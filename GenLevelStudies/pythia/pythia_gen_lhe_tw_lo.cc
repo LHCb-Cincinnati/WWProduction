@@ -1,6 +1,6 @@
 /**
  * @file pythia_gen_lhe_tw_lo.cc
- * @brief Shower unmatched LO tW LHE events and store born/bare e-mu pairs.
+ * @brief Shower unmatched LO tW LHE events and store born/bare dileptons.
  *
  * Compile from the repository root with:
  * @code{.sh}
@@ -15,14 +15,13 @@
 
 #include "pythia_lhe_helpers.h"
 
-#include <cmath>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 
-/** Selects the leading opposite-sign, different-flavour hard tW pair. */
+/** Selects the leading opposite-sign hard tW dilepton pair. */
 class TwLoSelector : public pythia_lhe::EventSelector {
  public:
   /** Returns the unmatched-LO command-file basename. */
@@ -40,7 +39,7 @@ class TwLoSelector : public pythia_lhe::EventSelector {
   }
 
   /**
-   * Selects the highest-summed-pT status-23 opposite-sign e-mu pair.
+   * Selects the highest-summed-pT status-23 opposite-sign e/mu pair.
    *
    * Args:
    *   event: Complete Pythia event record.
@@ -69,9 +68,6 @@ class TwLoSelector : public pythia_lhe::EventSelector {
          minus != negative.end(); ++minus) {
       for (std::vector<int>::const_iterator plus = positive.begin();
            plus != positive.end(); ++plus) {
-        if (std::abs(event[*minus].id()) == std::abs(event[*plus].id())) {
-          continue;
-        }
         const double ptSum = event[*minus].pT() + event[*plus].pT();
         const bool betterTie =
             ptSum == bestPtSum
@@ -87,8 +83,8 @@ class TwLoSelector : public pythia_lhe::EventSelector {
 
     if (bestNegative < 0 || bestPositive < 0) {
       std::ostringstream reason;
-      reason << "expected an opposite-sign, different-flavour status-23 e/mu "
-             << "pair; found " << negative.size() << " negative and "
+      reason << "expected an opposite-sign status-23 e/mu pair; found "
+             << negative.size() << " negative and "
              << positive.size() << " positive hard e/mu candidates";
       failureReason = reason.str();
       return false;
@@ -118,3 +114,4 @@ int main(int argc, char* argv[]) {
   const TwLoSelector selector;
   return pythia_lhe::run(argc, argv, selector);
 }
+
