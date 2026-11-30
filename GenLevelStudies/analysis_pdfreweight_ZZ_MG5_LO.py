@@ -608,24 +608,6 @@ axs.stairs(
     label="CT09MCS"
 )
 axs.stairs(
-    weighthist_dict["lo_mean"].view().value, 
-    edges=weighthist_dict["lo_mean"].axes[0].edges,
-    label="Mean Central Value",
-    color="black",
-    zorder=3
-)
-axs.bar(
-    x=weighthist_dict["lo_mean"].axes[0].centers, 
-    height= 2*weighthist_dict["lo_mean"].view().variance, 
-    bottom=weighthist_dict["lo_mean"].view().value - weighthist_dict["lo_mean"].view().variance, 
-    width=weighthist_dict["lo_mean"].axes[0].widths, 
-    linewidth=0, 
-    color="black", 
-    alpha=0.25, 
-    label="Mean RMS Envelope",
-    zorder=2
-)
-axs.stairs(
     nnpdf31lo_hist_dict["PDFMember0Weight"].view().value, 
     edges=nnpdf31lo_hist_dict["PDFMember0Weight"].axes[0].edges,
     label="NNPDF31NLO",
@@ -662,6 +644,17 @@ axs.stairs(
     label="PDF4LHC21",
     color="purple"
 )
+axs.bar(
+    x=pdf4lhc_central_hist.axes[0].centers,
+    height=(pdf4lhc_upperenv_hist.view().value - pdf4lhc_lowerenv_hist.view().value),
+    bottom=pdf4lhc_lowerenv_hist.view().value,
+    width=pdf4lhc_central_hist.axes[0].widths,
+    linewidth=0,
+    color="purple",
+    alpha=0.25,
+    label="PDF4LHC21 68% CL Envelope",
+    zorder=2
+)
 axs.set_xlim((0, 300))
 axs.set_ylim((0, 1.5))
 axs.set_title("")
@@ -679,24 +672,6 @@ axs.stairs(
     dilepton_id_mass_pdfreweight_hist.view().value, 
     edges=dilepton_id_mass_pdfreweight_hist.axes[0].edges,
     label="CT09MCS"
-)
-axs.stairs(
-    weighthist_dict["lo_mean"].view().value, 
-    edges=weighthist_dict["lo_mean"].axes[0].edges,
-    label="Mean Central Value",
-    color="black",
-    zorder=3
-)
-axs.bar(
-    x=weighthist_dict["lo_mean"].axes[0].centers, 
-    height= 2*weighthist_dict["lo_mean"].view().variance, 
-    bottom=weighthist_dict["lo_mean"].view().value - weighthist_dict["lo_mean"].view().variance, 
-    width=weighthist_dict["lo_mean"].axes[0].widths, 
-    linewidth=0, 
-    color="black", 
-    alpha=0.25, 
-    label="Mean RMS Envelope",
-    zorder=2
 )
 axs.stairs(
     msht20lo_hist_dict["PDFMember0Weight"].view().value, 
@@ -734,6 +709,17 @@ axs.stairs(
     edges=pdf4lhc_central_hist.axes[0].edges,
     label="PDF4LHC21",
     color="purple"
+)
+axs.bar(
+    x=pdf4lhc_central_hist.axes[0].centers,
+    height=(pdf4lhc_upperenv_hist.view().value - pdf4lhc_lowerenv_hist.view().value),
+    bottom=pdf4lhc_lowerenv_hist.view().value,
+    width=pdf4lhc_central_hist.axes[0].widths,
+    linewidth=0,
+    color="purple",
+    alpha=0.25,
+    label="PDF4LHC21 68% CL Envelope",
+    zorder=2
 )
 axs.set_xlim((0, 300))
 axs.set_ylim((0, 1.5))
@@ -793,6 +779,17 @@ axs.bar(
     alpha=0.25, 
     label="Mean RMS Envelope"
 )
+axs.bar(
+    x=pdf4lhc_central_hist.axes[0].centers,
+    height=(pdf4lhc_upperenv_hist.view().value - pdf4lhc_lowerenv_hist.view().value),
+    bottom=pdf4lhc_lowerenv_hist.view().value,
+    width=pdf4lhc_central_hist.axes[0].widths,
+    linewidth=0,
+    color="purple",
+    alpha=0.25,
+    label="PDF4LHC21 68% CL Envelope",
+    zorder=2
+)
 axs.set_xlim((0, 300))
 axs.set_ylim((0, 1.5))
 axs.set_title("")
@@ -829,22 +826,6 @@ axs.stairs(
     edges=weighthist_dict["msht20lo"].axes[0].edges,
     label="MSHT20LO",
     color="red"
-)
-axs.stairs(
-    weighthist_dict["lo_mean"].view().value,
-    edges=weighthist_dict["lo_mean"].axes[0].edges,
-    label="Mean Central Value",
-    color="black"
-)
-axs.bar(
-    x=weighthist_dict["lo_mean"].axes[0].centers,
-    height= 2*weighthist_dict["lo_mean"].view().variance,
-    bottom=weighthist_dict["lo_mean"].view().value - weighthist_dict["lo_mean"].view().variance,
-    width=weighthist_dict["lo_mean"].axes[0].widths,
-    linewidth=0,
-    color="black",
-    alpha=0.25,
-    label="Mean RMS Envelope"
 )
 axs.stairs(
     pdf4lhc_central_hist.view().value,

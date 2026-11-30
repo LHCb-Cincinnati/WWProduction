@@ -129,6 +129,9 @@ for i in range(num_pdf4lhc21_members):
     pdf4lhc21_hist_dict[f"PDFMember{i}Weight"] = bh.Histogram(
         bh.axis.Variable(bins_list), storage=bh.storage.Weight()
     )
+dilepton_id_mass_mg5_pdf4lhc = bh.Histogram(
+    bh.axis.Variable(bins_list), storage=bh.storage.Weight()
+)
 
 # Loop over files in small steps
 for tree in tree_iterator:
@@ -237,11 +240,18 @@ for tree in tree_iterator:
             dilepton_vec.m / GeV, 
             weight=tree["MSHT20NLO_Members"][member_name][lepton_mask]*scale_factor
         )
-    for member_name in tree["PDF4LHC21_Members"].fields:
+    for member_name in tree["PDF4LHC21LO_Members"].fields:
         pdf4lhc21_hist_dict[member_name].fill(
             dilepton_vec.m / GeV, 
-            weight=tree["PDF4LHC21_Members"][member_name][lepton_mask]*scale_factor
+            weight=tree["PDF4LHC21LO_Members"][member_name][lepton_mask]*scale_factor
         )
+    dilepton_id_mass_mg5_pdf4lhc.fill(
+        dilepton_vec.m / GeV, 
+        weight=scale_factor * (
+            tree["MG5_PDF_RWGT"]["mg5PDF4LHC21wgt"][lepton_mask]
+            / tree["MG5_PDF_RWGT"]["mg5CT09MCSwgt"][lepton_mask]
+        )
+    )
 
 
     unweighted_event_counter += len(dilepton_vec)
@@ -315,6 +325,10 @@ print(f"Weighted Events: {unweighted_event_counter * scale_factor}")
 for weight_name in weight_name_list:
     print(f"{weight_name}: {weighthist_dict[weight_name + '__kfactor__bin'].view().value.sum() / dilepton_id_mass_pdfreweight_hist.view().value.sum() * unweighted_event_counter * scale_factor}")
 print(f"Mean PDF: {weighthist_dict['nlo_mean__kfactor__bin'].view().value.sum() / dilepton_id_mass_pdfreweight_hist.view().value.sum() * unweighted_event_counter * scale_factor}")
+print(f"PDF4LHC21 Lower CL Value: {pdf4lhc21_lowerenv_hist.view(flow=True).value.sum() / dilepton_id_mass_pdfreweight_hist.view(flow=True).value.sum() * unweighted_event_counter * scale_factor}")
+print(f"PDF4LHC21 Upper CL Value: {pdf4lhc21_upperenv_hist.view(flow=True).value.sum() / dilepton_id_mass_pdfreweight_hist.view(flow=True).value.sum() * unweighted_event_counter * scale_factor}")
+print(f"PDF4LHC21 Statistical Uncertainty: {np.sqrt(weighthist_dict['pdf4lhc21__kfactor__bin'].view(flow=True).variance.sum())}")
+print(f"PDF4LHC21 MG5 RWGT: {dilepton_id_mass_mg5_pdf4lhc.view(flow=True).value.sum() / dilepton_id_mass_pdfreweight_hist.view(flow=True).value.sum() * unweighted_event_counter * scale_factor}")
 
 if args.debug:
     pass
@@ -448,6 +462,68 @@ axs.legend(hist_handles, hist_labels)
 fig.savefig('DiLeptonMassPDFVariations.png')
 plt.close()
 
+# PDF4LHC Replica Variation Plot
+fig, axs = plt.subplots()
+plt.subplots_adjust(top=0.85)
+axs.stairs(
+    weighthist_dict["nnpdf31nlo__kfactor__bin"].view().value,
+    edges=weighthist_dict["nnpdf31nlo__kfactor__bin"].axes[0].edges,
+    label="NNPDF31NLO",
+    color="green"
+)
+axs.stairs(
+    weighthist_dict["ct18nlo__kfactor__bin"].view().value,
+    edges=weighthist_dict["ct18nlo__kfactor__bin"].axes[0].edges,
+    label="CT18NLO",
+    color="blue"
+)
+axs.stairs(
+    weighthist_dict["msht20nlo__kfactor__bin"].view().value,
+    edges=weighthist_dict["msht20nlo__kfactor__bin"].axes[0].edges,
+    label="MSHT20NLO",
+    color="red"
+)
+axs.stairs(
+    pdf4lhc21_central_hist.view().value,
+    edges=pdf4lhc21_central_hist.axes[0].edges,
+    label="PDF4LHC21 LO RWGT",
+    color="purple",
+    zorder=3
+)
+axs.stairs(
+    dilepton_id_mass_mg5_pdf4lhc.view().value,
+    edges=dilepton_id_mass_mg5_pdf4lhc.axes[0].edges,
+    label="PDF4LHC21 NLO RWGT",
+    color="black",
+    zorder=3
+)
+axs.stairs(
+    dilepton_id_mass_pdfreweight_hist.view().value,
+    edges=dilepton_id_mass_pdfreweight_hist.axes[0].edges,
+    label="CT09MCS",
+    color="grey"
+)
+axs.bar(
+    x=pdf4lhc21_central_hist.axes[0].centers,
+    height=(pdf4lhc21_upperenv_hist.view().value - pdf4lhc21_lowerenv_hist.view().value),
+    bottom=pdf4lhc21_lowerenv_hist.view().value,
+    width=pdf4lhc21_central_hist.axes[0].widths,
+    linewidth=0,
+    color="purple",
+    alpha=0.25,
+    label="PDF4LHC21 LO RWGT 68% CL Envelope",
+    zorder=4
+)
+axs.set_xlim((0, 300))
+axs.set_ylim((0, 45))
+axs.set_title("")
+axs.set_xlabel("$M_{e \\mu} (GeV)$")
+axs.set_ylabel("$ \\frac{d \\sigma}{d M_{e \\mu}} \\left( \\frac{\\mathrm{fb}}{\\mathrm{GeV}} \\right)$")
+hist_handles, hist_labels = axs.get_legend_handles_labels()
+axs.legend(hist_handles, hist_labels)
+fig.savefig('DiLeptonMassPDFVariations_PDF4LHC21.png')
+plt.close()
+print(dilepton_id_mass_mg5_pdf4lhc.view().value)
 # Save Histos in ROOT
 os.chdir(at.find_WW_path() + "/GenLevelStudies/Histograms")
 with uproot.recreate(ofile_name + ".root") as root_file:
