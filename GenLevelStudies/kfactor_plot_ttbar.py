@@ -168,19 +168,6 @@ axs[0][0].fill_between(
     fit_func(x_fine, *upperenv_m.values), 
     color='blue', alpha=0.3, label='Scale Envelope'
 )
-axs[0][0].stairs(
-    upper_hist.view().value, 
-    edges=central_hist.axes[0].edges,
-    color="blue",
-    linestyle=':',
-    label="Scale Histogram"
-)
-axs[0][0].stairs(
-    lower_hist.view().value, 
-    edges=central_hist.axes[0].edges,
-    color="blue",
-    linestyle=':',
-)
 # axs[0][0].errorbar(
 #     profile_hist.view().value,
 #     lower_hist.view().value,

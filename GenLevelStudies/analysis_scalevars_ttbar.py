@@ -66,7 +66,7 @@ else:
 # Variables
 invmass_cut = 0
 unweighted_event_counter = 0
-weights_bool = False
+weights_bool = True
 
 # Binning Scheme
 bins_list = list(np.linspace(0, 100, 4)) + [150, 200, 2000]
@@ -373,7 +373,7 @@ if weights_bool:
         yerr = np.sqrt(upper_env_hist.view().variance),
         label="Upper Envelope"
     )
-    axs.set_xlim((0, 200))
+    axs.set_xlim((0, 300))
     axs.set_title("Scale Variations")
     axs.set_xlabel("$M_{e \\mu} (GeV)$")
     axs.set_ylabel("$ \\frac{d \\sigma}{d M_{e \\mu}} \\left( \\frac{\\mathrm{fb}}{\\mathrm{GeV}} \\right)$")

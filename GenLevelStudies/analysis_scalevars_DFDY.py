@@ -39,7 +39,7 @@ weights_bool = True
 unweighted_event_counter = 0
 
 # Binning Scheme
-bins_list = [0] + list(np.linspace(33, 100, 7)) + [200, 2000] 
+bins_list = [0] + list(np.linspace(33, 100, 7)) + [300, 2000] 
 
 # Define histograms
 dilepton_id_mass_rghbin_hist = bh.Histogram(bh.axis.Regular(26, 20, 306), storage=bh.storage.Weight())
@@ -386,6 +386,7 @@ plt.savefig(folder_path + "/" + save_str + '.png')
 plt.close()
 
 # Save Histograms
+os.chdir(at.find_WW_path() + "/GenLevelStudies/Histograms")
 if weights_bool:
 # Mu=1.0 Histogram
     with uproot.recreate(ofile_name + ".root") as root_file:
@@ -393,8 +394,6 @@ if weights_bool:
         root_file["DileptonKFactorFine_upperenv"] = upper_env_hist
         root_file["DileptonKFactorFine_lowerenv"] = lower_env_hist
         root_file["EtaEtaYield"] = eta_hist
-
-    os.chdir(at.find_WW_path() + "/GenLevelStudies/Histograms")
     pickle_dict = {
         "DiLeptonMassRough": [weighthist_pdf_dict["pdf4lhc21__rgh__bin"]],
         "DileptonMassFine": [weighthist_pdf_dict["pdf4lhc21__fine__bin"]],
@@ -429,7 +428,6 @@ else:
         root_file["DileptonKFactorFine_CT18NLO_LowerRMS"] = dilepton_id_mass_kfactorbin_hist
         root_file["DileptonKFactorFine_CT18NLO_UpperRMS"] = dilepton_id_mass_kfactorbin_hist
         root_file["EtaEtaYield"] = eta_hist
-    os.chdir(at.find_WW_path() + "/GenLevelStudies/Histograms")
     pickle_dict = {
         "DiLeptonMassRough": [dilepton_id_mass_kfactorbin_hist],
         "DileptonMassFine": [dilepton_id_mass_kfactorbin_hist],
