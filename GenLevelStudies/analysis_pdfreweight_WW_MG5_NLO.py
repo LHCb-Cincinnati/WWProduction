@@ -1,1103 +1,962 @@
-# Imports
-import sys
+"""Analyze WW dilepton masses and NLO LHE PDF uncertainties.
+
+The selected PDF spectra use Bare leptons and the forward e-mu fiducial
+selection. The Born-versus-Bare comparison is deliberately inclusive so that
+selection migration does not sculpt either mass distribution.
+
+Example:
+    conda run -n hep python analysis_pdfreweight_WW_MG5_NLO.py \
+        ../.agents/skills/analysis/assets/ex_WW.root -p -o Ex_WW_PDF_Test
+"""
+
+# Standard library packages
 import os
-import pdb
 import pickle
-# Scikit Packages
-import numpy as np
-import matplotlib.pyplot as plt
-# HEP Packages
-import boost_histogram as bh
+import sys
+
+# Third-party packages
 import awkward as ak
+import boost_histogram as bh
+import matplotlib
+import numpy as np
 import uproot
-import vector
-from hepunits.units import MeV, GeV
-# Personal Packages 
+from hepunits.units import GeV
+from matplotlib.ticker import MaxNLocator
+
+matplotlib.use("AGG")
+
+# Local packages
 import AnalysisTools as at
 
-# Functions
-def plot_pdf_rms(hist_dict, pdf_str):
-    """ hist should be in the order upper, lower, central
+import matplotlib.pyplot as plt
+
+
+PDF_FAMILIES = {
+    "PDF4LHC21": {
+        "branch": "PDF_variation_PDF4LHC21_mc",
+        "label": "PDF4LHC21 NNLO MC",
+        "method": "ordered",
+        "method_label": "68% CL ordered replica interval",
+        "color": "purple",
+    },
+    "PDF4LHC15": {
+        "branch": "PDF_variation_PDF4LHC15_nlo_mc",
+        "label": "PDF4LHC15 NLO MC",
+        "method": "ordered",
+        "method_label": "68% CL ordered replica interval",
+        "color": "#A65300",
+    },
+    "NNPDF31NLO": {
+        "branch": "PDF_variation_NNPDF31_nlo_as_0118",
+        "label": "NNPDF3.1 NLO",
+        "method": "replica_stddev",
+        "method_label": "68% CL replica standard deviation",
+        "color": "green",
+    },
+    "MSHT20NLO": {
+        "branch": "PDF_variation_MSHT20nlo_as118",
+        "label": "MSHT20 NLO",
+        "method": "asymmetric_hessian",
+        "method_label": "68% CL asymmetric Hessian",
+        "confidence_scale": 1.0,
+        "color": "darkred",
+    },
+    "CT18NLO": {
+        "branch": "PDF_variation_CT18NLO",
+        "label": "CT18 NLO",
+        "method": "asymmetric_hessian",
+        "method_label": "68% CL asymmetric Hessian",
+        "confidence_scale": 1.0 / 1.64485,
+        "color": "blue",
+    },
+}
+
+PDF_BINS = list(np.linspace(0, 100, 4)) + [150, 200, 2000]
+LEGEND_FONT_SIZE = 18
+NOMINAL_STATISTICAL_LAST_X = 250.0
+CROSS_SECTION_Y_LABEL = r"$\sigma$ [fb]"
+
+
+def make_weight_histogram(axis):
+    """Create a one-dimensional weighted histogram.
+
+    Args:
+        axis (bh.axis.Axis): Histogram axis.
+
+    Returns:
+        bh.Histogram: Empty histogram with weighted storage.
     """
 
-    fig, axs = plt.subplots()
-    plt.subplots_adjust(top=0.85)
-    hist = hist_dict["PDFMember0Weight"]
-    axs.stairs(
-        hist.view().value, 
-        edges=hist.axes[0].edges,
-        label = pdf_str.upper() + " Central Value"
-    )
-    axs.bar(
-        hist.axes[0].centers,
-        hist.view().value,
-        width = hist.axes[0].widths,
-        yerr = hist.view().variance,
-        fill = False,
-        label = pdf_str.upper() + " RMS Envelope"
-    )
-    axs.set_xlim((0, 300))
-    # axs.set_ylim((0, 35))
-    axs.set_title("PDF Variations")
-    axs.set_xlabel("$M_{e \\mu} (GeV)$")
-    axs.set_ylabel("$ \\frac{d \\sigma}{d M_{e \\mu}}$")
-    fig.savefig(f'DiLeptonMass_PDFVariations_{pdf_str}.png')
-    plt.close()
+    return bh.Histogram(axis, storage=bh.storage.Weight())
 
 
-# Parse Inputs
-parser = at.Parser(sys.argv[1:])
-args = parser.args
-file_name_list =  [file.name for file in args.input_files]
-cross_section = args.cross_section
-ofile_name = args.output
-luminosity = args.luminosity # Luminosity in fb^-1
+def pdf_member_number(field_name):
+    """Extract a PDF member number without requiring Python 3.9.
 
-# Get Tree
-tree_iterator = uproot.iterate(
-    [file_name + ":Tree"for file_name in file_name_list],
-    step_size=45000
-)
+    Args:
+        field_name (str): ROOT field name in the form ``PDFMemberN``.
 
-# Scale Factor
-if args.cross_section == False:
-    scale_factor = 1
-else:
-    scale_factor = args.cross_section
+    Returns:
+        int: Numeric PDF member index.
 
-# Variables
-unweighted_event_counter = 0
-unweighted_event_counter = 0
-num_nnpdf31lo_members = 101
-num_msht20lo_members = 61
-num_nnpdf31nlo_members = 101
-num_ct18nlo_members = 59
-num_msht20nlo_members = 65
-num_pdf4lhc_members = 101
+    Raises:
+        ValueError: If the field does not follow the required naming scheme.
+    """
 
-# Binning Scheme
-bins_list = list(np.linspace(0, 100, 4)) + [150, 200, 2000] 
+    prefix = "PDFMember"
+    if not field_name.startswith(prefix):
+        raise ValueError(f"Unrecognized PDF member field: {field_name}")
+    member_text = field_name[len(prefix):]
+    if not member_text.isdigit():
+        raise ValueError(f"Unrecognized PDF member field: {field_name}")
+    return int(member_text)
 
-# Define histograms
-dilepton_id_mass_rghbin_hist = bh.Histogram(bh.axis.Regular(8, 0, 200), storage=bh.storage.Weight())
-dilepton_id_mass_finebin_hist = bh.Histogram(bh.axis.Regular(50, 20, 306), storage=bh.storage.Weight())
-dilepton_id_mass_pdfreweight_hist = bh.Histogram(
-    bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-)
-dilepton_id_mass_pdfreweight_profilehist = bh.Histogram(
-    bh.axis.Variable(bins_list), storage=bh.storage.WeightedMean()
-)
-weight_name_list = ["nnpdf31lo", "ct18lo", "msht20lo", "nnpdf31nlo", "ct18nlo", "msht20nlo", "pdf4lhc21"]
-weighthist_dict = {}
-for weight_name in weight_name_list:
-    weighthist_dict[weight_name] = bh.Histogram(
-        bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-    )
-nnpdf31lo_hist_dict = {}
-for i in range(num_nnpdf31lo_members):
-    nnpdf31lo_hist_dict[f"PDFMember{i}Weight"] = bh.Histogram(
-        bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-    )
-msht20lo_hist_dict = {}
-for i in range(num_msht20lo_members):
-    msht20lo_hist_dict[f"PDFMember{i}Weight"] = bh.Histogram(
-        bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-    )
-nnpdf31nlo_hist_dict = {}
-for i in range(num_nnpdf31nlo_members):
-    nnpdf31nlo_hist_dict[f"PDFMember{i}Weight"] = bh.Histogram(
-        bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-    )
-ct18nlo_hist_dict = {}
-for i in range(num_ct18nlo_members):
-    ct18nlo_hist_dict[f"PDFMember{i}Weight"] = bh.Histogram(
-        bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-    )
-msht20nlo_hist_dict = {}
-for i in range(num_msht20nlo_members):
-    msht20nlo_hist_dict[f"PDFMember{i}Weight"] = bh.Histogram(
-        bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-    )
-pdf4lhc_hist_dict = {}
-for i in range(num_pdf4lhc_members):
-    pdf4lhc_hist_dict[f"PDFMember{i}Weight"] = bh.Histogram(
-        bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-    )
-dilepton_id_mass_mg5_pdf4lhc = bh.Histogram(
-    bh.axis.Variable(bins_list), storage=bh.storage.Weight()
-)
 
-# Loop over files in small steps
-for tree in tree_iterator:
-    # Create Vectors
-    lminus_vec = vector.zip({
-        'px': tree['TargetAntiLepton'].px * GeV,
-        'py': tree['TargetAntiLepton'].py * GeV,
-        'pz': tree['TargetAntiLepton'].pz * GeV,
-        'e': tree['TargetAntiLepton'].e * GeV,
-        'pid': tree['TargetAntiLepton'].pid
-    })
-    lplus_vec = vector.zip({
-        'px': tree['TargetLepton'].px * GeV,
-        'py': tree['TargetLepton'].py * GeV,
-        'pz': tree['TargetLepton'].pz * GeV,
-        'e': tree['TargetLepton'].e * GeV,
-        'pid': tree['TargetLepton'].pid
-    })
-    dilepton_vec = lminus_vec + lplus_vec
-    muon_vec = ak.where((abs(lminus_vec.pid)==13), lminus_vec, lplus_vec)
-    electron_vec = ak.where((abs(lminus_vec.pid)==11), lminus_vec, lplus_vec)
-    leading_lepton_vec = ak.where((lplus_vec.pt>lminus_vec.pt), lplus_vec, lminus_vec)
-    trailing_lepton_vec = ak.where((lplus_vec.pt<lminus_vec.pt), lplus_vec, lminus_vec)
+def inspect_pdf_schema(file_names):
+    """Read and cross-check PDF member fields in every input ROOT file.
 
-    # Masks
-    both_lepton_tight_acc_mask = (
-        (lminus_vec.eta>2.2)
-        & (lminus_vec.eta<4.4)
-        & (lplus_vec.eta>2.2)
-        & (lplus_vec.eta<4.4)
-    ) 
-    mue_decay_mask = (((lminus_vec.pid==13) & (lplus_vec.pid==-11))
-                        | ((lminus_vec.pid==11) & (lplus_vec.pid==-13)))
-    deltar_mask = (np.abs(lminus_vec.deltaR(lplus_vec)) > 0.1)
-    high_pT_lepton_mask = ((electron_vec.pt / GeV >30) & (muon_vec.pt / GeV >25))
-    lepton_mask = (
-        both_lepton_tight_acc_mask
-        & high_pT_lepton_mask
-        & mue_decay_mask
-        & deltar_mask
+    Args:
+        file_names (list[str]): Input ROOT paths.
+
+    Returns:
+        tuple[dict[str, list[str]], str]: Numerically ordered member names by
+        PDF family and the resolved CT09MCS branch name.
+
+    Raises:
+        KeyError: If a required tree or branch is missing.
+        ValueError: If files disagree on their PDF member fields.
+    """
+
+    required_particle_branches = {
+        "BornLepton",
+        "BornAntiLepton",
+        "BareLepton",
+        "BareAntiLepton",
+    }
+    expected_members = None
+    expected_ct09_branch = None
+    for file_name in file_names:
+        with uproot.open(file_name) as root_file:
+            if "Tree" not in root_file:
+                raise KeyError(f"ROOT file has no 'Tree': {file_name}")
+            input_tree = root_file["Tree"]
+            available_branches = set(input_tree.keys(recursive=False))
+            missing_particles = required_particle_branches - available_branches
+            if missing_particles:
+                raise KeyError(
+                    f"Missing particle branches in {file_name}: "
+                    f"{sorted(missing_particles)}"
+                )
+            file_ct09_branch = at.resolve_ct09mcs_weight_branch(
+                available_branches
+            )
+
+            file_members = {}
+            for family, settings in PDF_FAMILIES.items():
+                branch = settings["branch"]
+                if branch not in available_branches:
+                    raise KeyError(f"Missing PDF branch '{branch}' in {file_name}")
+                fields = input_tree.arrays([branch], entry_stop=1)[branch].fields
+                file_members[family] = sorted(
+                    fields,
+                    key=pdf_member_number,
+                )
+                if not file_members[family] or file_members[family][0] != "PDFMember0":
+                    raise ValueError(
+                        f"PDF branch '{branch}' has no PDFMember0 central value."
+                    )
+
+            if expected_members is None:
+                expected_members = file_members
+                expected_ct09_branch = file_ct09_branch
+            elif file_members != expected_members:
+                raise ValueError(
+                    f"PDF member fields in {file_name} do not match the first "
+                    "input file."
+                )
+            elif file_ct09_branch != expected_ct09_branch:
+                raise ValueError(
+                    f"CT09MCS branch alias in {file_name} does not match the "
+                    "first input file."
+                )
+    return expected_members, expected_ct09_branch
+
+
+def initialize_histograms(pdf_members):
+    """Create general histograms and compact PDF-member accumulators.
+
+    Args:
+        pdf_members (dict[str, list[str]]): Member names by PDF family.
+
+    Returns:
+        tuple[dict, dict, bh.Histogram]: General histograms, PDF member-by-bin
+        arrays, and the raw CT09MCS histogram.
+    """
+
+    general_histograms = {
+        "rough": make_weight_histogram(bh.axis.Regular(8, 0, 200)),
+        "fine": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+        "nominal": make_weight_histogram(bh.axis.Variable(PDF_BINS)),
+        "born_inclusive": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+        "bare_inclusive": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+    }
+    num_pdf_bins_with_flow = len(PDF_BINS) + 1
+    member_accumulators = {
+        family: {
+            "members": list(members),
+            "sumw": np.zeros((len(members), num_pdf_bins_with_flow)),
+            "central_sumw2": np.zeros(num_pdf_bins_with_flow),
+        }
+        for family, members in pdf_members.items()
+    }
+    ct09_histogram = make_weight_histogram(bh.axis.Variable(PDF_BINS))
+    return general_histograms, member_accumulators, ct09_histogram
+
+
+def accumulate_weighted_bins(values, weights, edges):
+    """Accumulate weighted values into regular and flow bins.
+
+    Args:
+        values (np.ndarray): Values to bin.
+        weights (np.ndarray): Per-value weights.
+        edges (np.ndarray): Regular-bin edges.
+
+    Returns:
+        np.ndarray: Weighted sums ordered as underflow, regular bins, and
+        overflow.
+    """
+
+    values_array = np.asarray(values, dtype=float)
+    weights_array = np.asarray(weights, dtype=float)
+    if values_array.shape != weights_array.shape:
+        raise ValueError("Values and weights must have matching shapes.")
+    bin_indices = np.searchsorted(edges, values_array, side="right")
+    return np.bincount(
+        bin_indices,
+        weights=weights_array,
+        minlength=len(edges) + 1,
+    ).astype(float)
+
+
+def histogram_from_flow_values(axis, values, variances=None):
+    """Create a weighted histogram from arrays including flow bins.
+
+    Args:
+        axis (bh.axis.Axis): Histogram axis.
+        values (np.ndarray): Bin values including underflow and overflow.
+        variances (np.ndarray | None): Optional bin variances including flow.
+
+    Returns:
+        bh.Histogram: Populated weighted histogram.
+
+    Raises:
+        ValueError: If an input array does not match the histogram shape.
+    """
+
+    histogram = make_weight_histogram(axis)
+    histogram_values = np.asarray(values, dtype=float)
+    if histogram_values.shape != histogram.view(flow=True).value.shape:
+        raise ValueError("Histogram values do not match the requested axis.")
+    histogram.view(flow=True).value[...] = histogram_values
+    if variances is None:
+        histogram.view(flow=True).variance[...] = 0.0
+    else:
+        histogram_variances = np.asarray(variances, dtype=float)
+        if histogram_variances.shape != histogram_values.shape:
+            raise ValueError("Histogram variances do not match the values.")
+        histogram.view(flow=True).variance[...] = histogram_variances
+    return histogram
+
+
+def fill_histograms(
+    file_names,
+    scale_factor,
+    general_histograms,
+    member_accumulators,
+    ct09_histogram,
+    ct09_branch,
+    debug,
+):
+    """Fill general histograms and compact PDF-member accumulators.
+
+    Args:
+        file_names (list[str]): Input ROOT paths.
+        scale_factor (float): Constant ``--cross-section`` weight.
+        general_histograms (dict[str, bh.Histogram]): Nominal and inclusive
+            histograms to fill.
+        member_accumulators (dict): PDF member-by-bin arrays to fill.
+        ct09_histogram (bh.Histogram): Raw CT09MCS weighted histogram.
+        ct09_branch (str): Resolved CT09MCS ROOT branch.
+        debug (bool): Stop after the first ROOT chunk when true.
+
+    Returns:
+        tuple[int, int]: Total input events and selected events.
+    """
+
+    total_events = 0
+    selected_events = 0
+    tree_iterator = uproot.iterate(
+        [f"{file_name}:Tree" for file_name in file_names],
+        step_size=45000,
     )
+    for tree in tree_iterator:
+        bare_dilepton, selection_mask = at.build_ww_selected_bare_dileptons(tree)
+        selected_mass = bare_dilepton.m[selection_mask] / GeV
+        born_inclusive = at.build_ww_inclusive_dilepton(tree, "Born")
+        bare_inclusive = at.build_ww_inclusive_dilepton(tree, "Bare")
 
-    # Apply Masks
-    # Note here that muon/electron vec and dilepton vec have different lengths.
-    muon_vec = muon_vec[mue_decay_mask & high_pT_lepton_mask & deltar_mask]
-    electron_vec = electron_vec[mue_decay_mask & high_pT_lepton_mask & deltar_mask]
-    dilepton_vec = dilepton_vec[lepton_mask]
-
-    # Fill histograms
-    dilepton_id_mass_rghbin_hist.fill(dilepton_vec.m / GeV, weight=scale_factor)
-    dilepton_id_mass_finebin_hist.fill(dilepton_vec.m / GeV, weight=scale_factor)
-    dilepton_id_mass_pdfreweight_hist.fill(dilepton_vec.m / GeV, weight=scale_factor)
-    dilepton_id_mass_pdfreweight_profilehist.fill(
-        dilepton_vec.m / GeV, weight=scale_factor, sample=dilepton_vec.m / GeV
-    )
-    for weight_name in tree["pdfReweight"].fields:
-        weighthist_dict[weight_name].fill(
-            dilepton_vec.m / GeV, 
-            weight=tree["pdfReweight"][weight_name][lepton_mask]*scale_factor
+        general_histograms["rough"].fill(selected_mass, weight=scale_factor)
+        general_histograms["fine"].fill(selected_mass, weight=scale_factor)
+        general_histograms["nominal"].fill(selected_mass, weight=scale_factor)
+        ct09_histogram.fill(
+            selected_mass,
+            weight=tree[ct09_branch][selection_mask] * scale_factor,
         )
-    for member_name in tree["NNPDF31LO_Members"].fields:
-        nnpdf31lo_hist_dict[member_name].fill(
-            dilepton_vec.m / GeV, 
-            weight=tree["NNPDF31LO_Members"][member_name][lepton_mask]*scale_factor
+        general_histograms["born_inclusive"].fill(
+            born_inclusive.m / GeV,
+            weight=scale_factor,
         )
-    for member_name in tree["MSHT20LO_Members"].fields:
-        msht20lo_hist_dict[member_name].fill(
-            dilepton_vec.m / GeV, 
-            weight=tree["MSHT20LO_Members"][member_name][lepton_mask]*scale_factor
+        general_histograms["bare_inclusive"].fill(
+            bare_inclusive.m / GeV,
+            weight=scale_factor,
         )
-    for member_name in tree["NNPDF31NLO_Members"].fields:
-        nnpdf31nlo_hist_dict[member_name].fill(
-            dilepton_vec.m / GeV, 
-            weight=tree["NNPDF31NLO_Members"][member_name][lepton_mask]*scale_factor
+
+        selected_mass_values = ak.to_numpy(selected_mass)
+        pdf_edges = np.asarray(PDF_BINS, dtype=float)
+        for family, settings in PDF_FAMILIES.items():
+            pdf_record = tree[settings["branch"]]
+            accumulator = member_accumulators[family]
+            if set(pdf_record.fields) != set(accumulator["members"]):
+                raise ValueError(f"PDF member fields changed within family {family}.")
+            for member_index, member in enumerate(accumulator["members"]):
+                selected_weights = ak.to_numpy(
+                    pdf_record[member][selection_mask] * scale_factor
+                )
+                accumulator["sumw"][member_index] += accumulate_weighted_bins(
+                    selected_mass_values,
+                    selected_weights,
+                    pdf_edges,
+                )
+                if member_index == 0:
+                    accumulator["central_sumw2"] += accumulate_weighted_bins(
+                        selected_mass_values,
+                        np.square(selected_weights),
+                        pdf_edges,
+                    )
+
+        total_events += len(tree)
+        selected_events += int(ak.sum(selection_mask))
+        if debug:
+            break
+    return total_events, selected_events
+
+
+def calculate_pdf_results(member_accumulators, general_histogram, ct09_histogram):
+    """Normalize and calculate family-level PDF and statistical results.
+
+    Args:
+        member_accumulators (dict): Filled PDF member-by-bin arrays.
+        general_histogram (bh.Histogram): General constant-weight spectrum in
+            PDF binning.
+        ct09_histogram (bh.Histogram): Raw CT09MCS weighted spectrum.
+
+    Returns:
+        tuple[dict, bh.Histogram, tuple[float, float, float]]: Family results,
+        normalized CT09MCS spectrum, and the normalized PDF4LHC21 integrated
+        interval.
+    """
+
+    general_view = general_histogram.view(flow=True)
+    ct09_view = ct09_histogram.view(flow=True)
+    normalization_factor = at.calc_pdf_histogram_normalization_factor(
+        ct09_histogram,
+        general_histogram,
+    )
+    results = {}
+    pdf4lhc21_cross_section = None
+    for family, settings in PDF_FAMILIES.items():
+        accumulator = member_accumulators[family]
+        member_values = accumulator["sumw"]
+        if settings["method"] == "ordered":
+            raw_band_values = at.calc_pdf_mc_envelope_values(member_values)
+        elif settings["method"] == "replica_stddev":
+            raw_band_values = at.calc_pdf_mc_stddev_values(member_values)
+        elif settings["method"] == "asymmetric_hessian":
+            raw_band_values = at.calc_pdf_asymmetric_hessian_values(
+                member_values,
+                confidence_scale=settings["confidence_scale"],
+            )
+        else:
+            raise ValueError(f"Unsupported PDF uncertainty method for {family}.")
+
+        normalized_band_values = at.normalize_pdf_band_values(
+            raw_band_values[0],
+            raw_band_values[1],
+            raw_band_values[2],
+            normalization_factor,
         )
-    for member_name in tree["CT18NLO_Members"].fields:
-        ct18nlo_hist_dict[member_name].fill(
-            dilepton_vec.m / GeV, 
-            weight=tree["CT18NLO_Members"][member_name][lepton_mask]*scale_factor
+        band = tuple(
+            histogram_from_flow_values(
+                bh.axis.Variable(PDF_BINS),
+                values,
+            )
+            for values in normalized_band_values
         )
-    for member_name in tree["MSHT20NLO_Members"].fields:
-        msht20nlo_hist_dict[member_name].fill(
-            dilepton_vec.m / GeV, 
-            weight=tree["MSHT20NLO_Members"][member_name][lepton_mask]*scale_factor
+        statistical_values, statistical_variances = (
+            at.calc_uncorrelated_pdf_normalization(
+                member_values[0],
+                accumulator["central_sumw2"],
+                ct09_view.value,
+                ct09_view.variance,
+                general_view.value,
+                general_view.variance,
+            )
         )
-    for member_name in tree["PDF4LHC21_Members"].fields:
-        pdf4lhc_hist_dict[member_name].fill(
-            dilepton_vec.m / GeV, 
-            weight=tree["PDF4LHC21_Members"][member_name][lepton_mask]*scale_factor
+        statistical_histogram = histogram_from_flow_values(
+            bh.axis.Variable(PDF_BINS),
+            statistical_values,
+            statistical_variances,
         )
-    dilepton_id_mass_mg5_pdf4lhc.fill(
-        dilepton_vec.m / GeV, 
-        weight=scale_factor * (
-            tree["MG5_PDF_RWGT"]["mg5PDF4LHC21wgt"][lepton_mask]
-            / tree["MG5_PDF_RWGT"]["mg5CT09MCSwgt"][lepton_mask]
+        results[family] = {
+            "band": band,
+            "ratio": at.calc_pdf_ratio_hists(*band),
+            "statistical": statistical_histogram,
+        }
+        if family == "PDF4LHC21":
+            reweight_values, reweight_variances = (
+                at.calc_uncorrelated_ratio_values(
+                    member_values[0],
+                    accumulator["central_sumw2"],
+                    ct09_view.value,
+                    ct09_view.variance,
+                )
+            )
+            results[family]["ct09_reweight"] = histogram_from_flow_values(
+                bh.axis.Variable(PDF_BINS),
+                reweight_values,
+                reweight_variances,
+            )
+            normalized_member_values = member_values * normalization_factor
+            pdf4lhc21_cross_section = (
+                at.calc_pdf_mc_cross_section_interval_values(
+                    normalized_member_values
+                )
+            )
+
+    ct09_central = general_histogram.copy()
+    return results, ct09_central, pdf4lhc21_cross_section
+
+
+def step_values(values):
+    """Extend binned values for Matplotlib post-step filled bands.
+
+    Args:
+        values (np.ndarray): One value per histogram bin.
+
+    Returns:
+        np.ndarray: Values with the final bin repeated once.
+    """
+
+    return np.append(values, values[-1])
+
+
+def statistical_marker_centers(histogram):
+    """Return statistical marker positions, adjusting the final nominal bin.
+
+    The last nominal bin spans 200--2000 GeV, whose geometric center lies
+    outside the 0--300 GeV plot range. Its marker is therefore displayed at
+    250 GeV without changing the bin contents or uncertainty.
+
+    Args:
+        histogram (bh.Histogram): Histogram whose marker positions are needed.
+
+    Returns:
+        np.ndarray: Marker positions for the regular bins.
+    """
+
+    centers = np.asarray(histogram.axes[0].centers, dtype=float).copy()
+    if np.array_equal(
+        histogram.axes[0].edges,
+        np.asarray(PDF_BINS, dtype=float),
+    ):
+        centers[-1] = NOMINAL_STATISTICAL_LAST_X
+    return centers
+
+
+def integrated_value_and_statistical_uncertainty(histogram):
+    """Integrate a weighted histogram and combine bin errors independently.
+
+    Args:
+        histogram (bh.Histogram): Weighted histogram to integrate, including
+            its flow bins.
+
+    Returns:
+        tuple[float, float]: Integrated value and statistical uncertainty.
+    """
+
+    integral = histogram.sum(flow=True)
+    return float(integral.value), float(np.sqrt(max(integral.variance, 0.0)))
+
+
+def plot_central_comparison(pdf_results, ct09_histogram, output_path):
+    """Plot CT09MCS and central spectra for all PDF families.
+
+    Args:
+        pdf_results (dict): Calculated PDF confidence bands.
+        ct09_histogram (bh.Histogram): Normalized CT09MCS spectrum.
+        output_path (str): Destination PNG path.
+    """
+
+    fig, axis = plt.subplots()
+    axis.stairs(
+        ct09_histogram.view().value,
+        ct09_histogram.axes[0].edges,
+        label="CT09MCS",
+        color="black",
+        linewidth=2,
+    )
+    for family, settings in PDF_FAMILIES.items():
+        central_histogram = pdf_results[family]["band"][0]
+        axis.stairs(
+            central_histogram.view().value,
+            central_histogram.axes[0].edges,
+            label=settings["label"],
+            color=settings["color"],
+        )
+    axis.set_xlim(0, 300)
+    axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
+    axis.set_ylabel(CROSS_SECTION_Y_LABEL)
+    axis.legend(fontsize=LEGEND_FONT_SIZE)
+    fig.tight_layout()
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_pdf_family(family, pdf_results, output_folder):
+    """Plot one PDF spectrum and its relative 68% CL interval.
+
+    Args:
+        family (str): PDF-family token from ``PDF_FAMILIES``.
+        pdf_results (dict): Calculated PDF confidence bands.
+        output_folder (str): Destination figure folder.
+    """
+
+    settings = PDF_FAMILIES[family]
+    central, lower, upper = pdf_results[family]["band"]
+    statistical = pdf_results[family]["statistical"]
+    edges = central.axes[0].edges
+    centers = statistical_marker_centers(central)
+
+    fig, axis = plt.subplots()
+    axis.stairs(
+        central.view().value,
+        edges,
+        label=settings["label"],
+        color=settings["color"],
+        linewidth=2,
+    )
+    axis.fill_between(
+        edges,
+        step_values(lower.view().value),
+        step_values(upper.view().value),
+        step="post",
+        color=settings["color"],
+        alpha=0.25,
+        label=settings["method_label"],
+    )
+    axis.errorbar(
+        centers,
+        statistical.view().value,
+        yerr=np.sqrt(statistical.view().variance),
+        fmt="none",
+        color=settings["color"],
+        capsize=3,
+        label="Statistical uncertainty",
+    )
+    axis.set_xlim(0, 300)
+    axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
+    axis.set_ylabel(CROSS_SECTION_Y_LABEL)
+    axis.legend(fontsize=LEGEND_FONT_SIZE)
+    fig.tight_layout()
+    fig.savefig(os.path.join(output_folder, f"DiLeptonMassPDFVariations_{family}.png"))
+    plt.close(fig)
+
+    lower_ratio, central_ratio, upper_ratio = pdf_results[family]["ratio"]
+    populated_bins = central.view().value != 0
+    lower_values = np.where(populated_bins, lower_ratio.view().value, np.nan)
+    central_values = np.where(populated_bins, central_ratio.view().value, np.nan)
+    upper_values = np.where(populated_bins, upper_ratio.view().value, np.nan)
+
+    fig, axis = plt.subplots()
+    axis.axhline(1.0, color="black", linewidth=1, label="Central value")
+    axis.stairs(central_values, edges, color=settings["color"], linewidth=2)
+    axis.fill_between(
+        edges,
+        step_values(lower_values),
+        step_values(upper_values),
+        step="post",
+        color=settings["color"],
+        alpha=0.25,
+        label=settings["method_label"],
+    )
+    axis.set_xlim(0, 300)
+    axis.set_ylim(0.7, 1.3)
+    axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
+    axis.set_ylabel(f"Variation / {settings['label']} central")
+    axis.legend(fontsize=LEGEND_FONT_SIZE)
+    fig.tight_layout()
+    fig.savefig(
+        os.path.join(
+            output_folder,
+            f"DiLeptonMassPDFVariations_Ratio_{family}.png",
         )
     )
-    unweighted_event_counter += len(dilepton_vec)
-    if args.debug:
-        break
+    plt.close(fig)
 
-# Store statistical variances before rewriting
-variance_stack = np.stack(
-    [
-        weighthist_dict["nnpdf31lo"].view(flow=True).variance,
-        weighthist_dict["ct18lo"].view(flow=True).variance,
-        weighthist_dict["msht20lo"].view(flow=True).variance,
-    ],
-    axis=0,
-)
-# RMS calculation for individual pdf families
-nnpdf31nlo_hist_dict = at.calc_pdf_rms(nnpdf31nlo_hist_dict)
-msht20nlo_hist_dict = at.calc_pdf_rms(msht20nlo_hist_dict)
-ct18nlo_hist_dict = at.calc_pdf_rms(ct18nlo_hist_dict)
-# Create mean NLO PDF histogram from individual families
-nnpdf31nlo_view = weighthist_dict["nnpdf31nlo"].view(flow=True)
-ct18nlo_view = weighthist_dict["ct18nlo"].view(flow=True)
-msht20nlo_view = weighthist_dict["msht20nlo"].view(flow=True)
-nlo_mean_hist = weighthist_dict["nnpdf31nlo"].copy()
-nlo_mean_view = nlo_mean_hist.view(flow=True)
 
-# Per-bin mean of the three NLO histograms
-values_stack = np.stack(
-    [
-        nnpdf31nlo_view.value,
-        ct18nlo_view.value,
-        msht20nlo_view.value,
-    ],
-    axis=0,
-)
-mean_values = np.mean(values_stack, axis=0)
-nlo_mean_view.value = mean_values
-nlo_mean_view.variance = np.sqrt(np.mean(np.abs(values_stack-mean_values)**2, axis=0))
-weighthist_dict["nlo_mean"] = nlo_mean_hist
-# Create RMS NLO PDF histogram
-nlo_rmslow_hist = weighthist_dict["nlo_mean"].copy()
-nlo_rmslow_hist.view(flow=True).value = nlo_rmslow_hist.view(flow=True).value - nlo_rmslow_hist.view(flow=True).variance
-nlo_rmshigh_hist = weighthist_dict["nlo_mean"].copy()
-nlo_rmshigh_hist.view(flow=True).value = nlo_rmshigh_hist.view(flow=True).value + nlo_rmshigh_hist.view(flow=True).variance
-# Create NNPDF31LO RMS NLO PDF histogram
-nnpdf31nlo_rmslow_hist = nnpdf31nlo_hist_dict["PDFMember0Weight"].copy()
-nnpdf31nlo_rmslow_hist.view(flow=True).value = nnpdf31nlo_rmslow_hist.view(flow=True).value - nnpdf31nlo_rmslow_hist.view(flow=True).variance
-nnpdf31nlo_rmslow_hist.view(flow=True).variance = weighthist_dict["nnpdf31nlo"].view(flow=True).variance
-nnpdf31nlo_rmshigh_hist = nnpdf31nlo_hist_dict["PDFMember0Weight"].copy()
-nnpdf31nlo_rmshigh_hist.view(flow=True).value = nnpdf31nlo_rmshigh_hist.view(flow=True).value + nnpdf31nlo_rmshigh_hist.view(flow=True).variance
-nnpdf31nlo_rmshigh_hist.view(flow=True).variance = weighthist_dict["nnpdf31nlo"].view(flow=True).variance
-nnpdf31nlo_rmslow_hist.view(flow=True).value[-1] = 0.0
-# Create MSHT20LO RMS NLO PDF histogram
-msht20nlo_rmslow_hist = msht20nlo_hist_dict["PDFMember0Weight"].copy()
-msht20nlo_rmslow_hist.view(flow=True).value = msht20nlo_rmslow_hist.view(flow=True).value - msht20nlo_rmslow_hist.view(flow=True).variance
-msht20nlo_rmslow_hist.view(flow=True).variance = weighthist_dict["msht20nlo"].view(flow=True).variance
-msht20nlo_rmshigh_hist = msht20nlo_hist_dict["PDFMember0Weight"].copy()
-msht20nlo_rmshigh_hist.view(flow=True).value = msht20nlo_rmshigh_hist.view(flow=True).value + msht20nlo_rmshigh_hist.view(flow=True).variance
-msht20nlo_rmshigh_hist.view(flow=True).variance = weighthist_dict["msht20nlo"].view(flow=True).variance
-msht20nlo_rmslow_hist.view(flow=True).value[-1] = 0.0
-# Create MSHT20LO RMS NLO PDF histogram
-ct18nlo_rmslow_hist = ct18nlo_hist_dict["PDFMember0Weight"].copy()
-ct18nlo_rmslow_hist.view(flow=True).value = ct18nlo_rmslow_hist.view(flow=True).value - ct18nlo_rmslow_hist.view(flow=True).variance
-ct18nlo_rmslow_hist.view(flow=True).variance = weighthist_dict["ct18nlo"].view(flow=True).variance
-ct18nlo_rmshigh_hist = ct18nlo_hist_dict["PDFMember0Weight"].copy()
-ct18nlo_rmshigh_hist.view(flow=True).value = ct18nlo_rmshigh_hist.view(flow=True).value + ct18nlo_rmshigh_hist.view(flow=True).variance
-ct18nlo_rmshigh_hist.view(flow=True).variance = weighthist_dict["ct18nlo"].view(flow=True).variance
-ct18nlo_rmslow_hist.view(flow=True).value[-1] = 0.0
-pdf4lhc_central_hist, pdf4lhc_lowerenv_hist, pdf4lhc_upperenv_hist = at.calc_pdf_mc_envelope(
-    pdf4lhc_hist_dict
-)
+def plot_general_histogram(histogram, output_path):
+    """Plot a general constant-weight dilepton-mass spectrum.
 
-# Reweight Histograms
-nlo_mean_hist_wstaterrs = weighthist_dict["nlo_mean"].copy()
-nlo_mean_hist_wstaterrs.view(flow=True).variance = np.sum(variance_stack) / 9
-pdf_rwgt_hist_central = at.divide_bh_histograms(
-    nlo_mean_hist_wstaterrs, 
-    dilepton_id_mass_pdfreweight_hist
-)
-pdf_rwgt_hist_lowerRMS = weighthist_dict["nlo_mean"].copy()
-pdf_rwgt_hist_lowerRMS.view(flow=True).value = (
-    pdf_rwgt_hist_lowerRMS.view(flow=True).value
-    - pdf_rwgt_hist_lowerRMS.view(flow=True).variance
-)
-pdf_rwgt_hist_lowerRMS = at.divide_bh_histograms(
-    pdf_rwgt_hist_lowerRMS, 
-    dilepton_id_mass_pdfreweight_hist, 
-    error_type="pass_through"
-)
-pdf_rwgt_hist_upperRMS = weighthist_dict["nlo_mean"].copy()
-pdf_rwgt_hist_upperRMS.view(flow=True).value = (
-    pdf_rwgt_hist_upperRMS.view(flow=True).value
-    + pdf_rwgt_hist_upperRMS.view(flow=True).variance
-)
-pdf_rwgt_hist_upperRMS = at.divide_bh_histograms(
-    pdf_rwgt_hist_upperRMS, 
-    dilepton_id_mass_pdfreweight_hist, 
-    error_type="pass_through"
-)
-pdf4lhc_rwgt_hist_central = at.divide_bh_histograms(
-    pdf4lhc_central_hist,
-    dilepton_id_mass_pdfreweight_hist
-)
+    Args:
+        histogram (bh.Histogram): General spectrum with statistical variance.
+        output_path (str): Destination PNG path.
+    """
 
-# Divide Hists
-pdfrwgt_hist = at.divide_bh_histograms(weighthist_dict["nlo_mean"], dilepton_id_mass_pdfreweight_hist)
-pdfrwgt_hist.view(flow=True).variance = (
-    weighthist_dict["nlo_mean"].view(flow=True).variance 
-    / dilepton_id_mass_pdfreweight_hist.view(flow=True).value
-)
-
-# Calc 68% CL Limits for PDF4LHC Weights
-pdf4lhc21_central_key = "PDFMember0Weight"
-pdf4lhc21_replica_keys = [key for key in pdf4lhc_hist_dict if key != pdf4lhc21_central_key]
-pdf4lhc21_replica_values = np.array(
-    [pdf4lhc_hist_dict[key].view(flow=True).value.sum() for key in pdf4lhc21_replica_keys]
-)
-pdf4lhc21_ordered_replica_values = np.sort(pdf4lhc21_replica_values)
-pdf4lhc21_lowercl_value = pdf4lhc21_ordered_replica_values[15]
-pdf4lhc21_uppercl_value = pdf4lhc21_ordered_replica_values[83]
-        
-# Print Statements:
-print(f"Unweighted Events: {unweighted_event_counter}")
-print(f"Weighted Events: {unweighted_event_counter * scale_factor}")
-for weight_name in weight_name_list:
-    print(f"{weight_name}: {weighthist_dict[weight_name].view(flow=True).value.sum() / dilepton_id_mass_pdfreweight_hist.view(flow=True).value.sum() * unweighted_event_counter * scale_factor}")
-print(f"Mean PDF: {weighthist_dict['nlo_mean'].view(flow=True).value.sum() / dilepton_id_mass_pdfreweight_hist.view(flow=True).value.sum() * unweighted_event_counter * scale_factor}")
-print(f"PDF4LHC21 Lower CL Value: {pdf4lhc21_lowercl_value / dilepton_id_mass_pdfreweight_hist.view(flow=True).value.sum() * unweighted_event_counter * scale_factor}")
-print(f"PDF4LHC21 Upper CL Value: {pdf4lhc21_uppercl_value / dilepton_id_mass_pdfreweight_hist.view(flow=True).value.sum() * unweighted_event_counter * scale_factor}")
-print(f"PDF4LHC21 Statistical Uncertainty: {np.sqrt(weighthist_dict['pdf4lhc21'].view(flow=True).variance.sum())}")
-print(f"PDF4LHC21 MG5 RWGT: {dilepton_id_mass_mg5_pdf4lhc.view(flow=True).value.sum() / dilepton_id_mass_pdfreweight_hist.view(flow=True).value.sum() * unweighted_event_counter * scale_factor}")
-
-if args.debug:
-    pass
-    exit()
-
-# Save Figures
-folder_path = at.create_folder_path(ofile_name, args.testing)
-os.chdir(folder_path)
-# Plot
-at.create_stair(dilepton_id_mass_rghbin_hist, "DiLepton Mass Linear Rough Binning",
-                luminosity=luminosity)
-at.create_stair(dilepton_id_mass_rghbin_hist, "DiLepton Mass Log Rough Binning", yscale='log',
-                luminosity=luminosity)
-at.create_stair(dilepton_id_mass_finebin_hist, "DiLepton Mass Linear Fine Binning",
-                luminosity=luminosity)
-at.create_stair(dilepton_id_mass_finebin_hist, "DiLepton Mass Log Fine Binning", yscale='log',
-                luminosity=luminosity)
-at.create_stair(dilepton_id_mass_pdfreweight_hist, "DiLepton Mass Linear K-Factor Binning",
-                luminosity=luminosity)
-at.create_stair(dilepton_id_mass_pdfreweight_hist, "DiLepton Mass Log K-Factor Binning", yscale='log',
-                luminosity=luminosity)
-at.create_stair(pdf_rwgt_hist_central, "PDF Reweight Central Value",
-                luminosity=luminosity)
-at.create_stair(pdf_rwgt_hist_central, "PDF Reweight Central Value Log", yscale="log",
-                luminosity=luminosity)
-at.create_stair(pdf_rwgt_hist_lowerRMS, "PDF Reweight Lower RMS",
-                luminosity=luminosity)
-at.create_stair(pdf_rwgt_hist_lowerRMS, "PDF Reweight Lower RMS Log", yscale="log",
-                luminosity=luminosity)
-at.create_stair(pdf_rwgt_hist_upperRMS, "PDF Reweight Upper RMS",
-                luminosity=luminosity)
-at.create_stair(pdf_rwgt_hist_upperRMS, "PDF Reweight Upper RMS Log", yscale="log",
-                luminosity=luminosity)
-at.create_stair(dilepton_id_mass_pdfreweight_profilehist, "DiLepton Mass Linear K-Factor Binning Profile Hist",
-                luminosity=luminosity)
-at.create_stair(pdfrwgt_hist, "DiLepton Mass Linear PDF RWT Hist",
-                luminosity=luminosity)
-
-# Special pdf plots
-for weight_name in tree["pdfReweight"].fields:
-    at.create_stacked_stair(
-        [weighthist_dict[weight_name], dilepton_id_mass_pdfreweight_hist],
-        f"DiLeptonMasspdfReweightBinning_{weight_name}",
-        [weight_name, "CT09MCS"]
+    fig, axis = plt.subplots()
+    axis.stairs(
+        histogram.view().value,
+        histogram.axes[0].edges,
+        color="black",
+        linewidth=2,
     )
-# NNPDF31LO RMS Plots
-plot_pdf_rms(
-    at.calc_pdf_rms(nnpdf31lo_hist_dict),
-    "NNPD31LO"
-)
-# MSHT20LO RMS Plots
-plot_pdf_rms(
-    at.calc_pdf_rms(msht20lo_hist_dict), "MSHT20LO"
-)
-# NNPDF31NLO RMS Plots
-plot_pdf_rms(
-    at.calc_pdf_rms(nnpdf31nlo_hist_dict),
-    "NNPD31NLO"
-)
-# CT18NLO RMS Plots
-plot_pdf_rms(
-    at.calc_pdf_rms(ct18nlo_hist_dict),
-    "CT18NLO"
-)
-# MSHT20LO RMS Plots
-plot_pdf_rms(
-    at.calc_pdf_rms(msht20nlo_hist_dict),
-    "MSHT20NLO"
-)
-# PDF Reweight Plots
-# Mean PDF Reweight Plot
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-axs.stairs(
-    pdf_rwgt_hist_central.view().value, 
-    edges=pdf_rwgt_hist_central.axes[0].edges,
-#     label="Central Value",
-    color="black",
-    zorder=3
-)
-axs.errorbar(
-    dilepton_id_mass_pdfreweight_profilehist.view().value,
-    pdf_rwgt_hist_central.view().value,
-    ecolor = "black",
-    linestyle = "",
-    yerr = pdf_rwgt_hist_central.view().variance,
-    label="RMS Deviation"
-)
-# axs.stairs(
-#     pdf_rwgt_hist_lowerRMS.view().value, 
-#     edges=pdf_rwgt_hist_lowerRMS.axes[0].edges,
-#     label="Lower Envelope",
-#     color="black"
-# )
-# axs.stairs(
-#     pdf_rwgt_hist_upperRMS.view().value, 
-#     edges=pdf_rwgt_hist_upperRMS.axes[0].edges,
-#     label="Upper Envelope",
-#     color="black"
-# )
-axs.set_xlim((0, 300))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("PDF Reweight Factor")
-# hist_handles, hist_labels = axs.get_legend_handles_labels()
-# axs.legend(hist_handles, hist_labels, loc="lower center")
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations_Reweight.png')
-plt.close()
-# PDF4LHC Reweight Plot
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-axs.stairs(
-    pdf4lhc_rwgt_hist_central.view().value,
-    edges=pdf4lhc_rwgt_hist_central.axes[0].edges,
-    color="black",
-    zorder=3
-)
-axs.errorbar(
-    pdf4lhc_rwgt_hist_central.axes[0].centers,
-    pdf4lhc_rwgt_hist_central.view().value,
-    ecolor="black",
-    linestyle="",
-    yerr=np.sqrt(pdf4lhc_rwgt_hist_central.view().variance),
-    label="Statistical Uncertainty"
-)
-axs.set_xlim((0, 300))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("PDF4LHC Reweight Factor")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-fig.savefig('PDF4LHCReweightHistogram.png')
-plt.close()
-# Mean PDF Ratio Plot
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-meanpdfnlo_lowerratio_hist, meanpdfnlo_centralratio_hist, meanpdfnlo_upperratio_hist = at.calc_rms_ratio_hists(
-    weighthist_dict["nlo_mean"], nlo_rmslow_hist, nlo_rmshigh_hist
-) 
-plt.axhline(y=1, color='black', linestyle='-', label="Central Value")
-axs.bar(
-    x=meanpdfnlo_centralratio_hist.axes[0].centers, 
-    height=(meanpdfnlo_upperratio_hist.view().value - meanpdfnlo_lowerratio_hist.view().value), 
-    bottom=meanpdfnlo_lowerratio_hist.view().value, 
-    width=meanpdfnlo_centralratio_hist.axes[0].widths, 
-    linewidth=0, 
-    color="grey", 
-    alpha=0.25, 
-    label="RMS Deviation"
-)
-# axs.stairs(
-#     meanpdflo_central_hist.view().value, 
-#     edges=meanpdflo_central_hist.axes[0].edges,
-#     label="Central Value",
-#     color="black",
-#     zorder=3
-# )
-# axs.stairs(
-#     meanpdflo_rmslow_hist.view().value, 
-#     edges=meanpdflo_rmslow_hist.axes[0].edges,
-#     label="Lower Envelope",
-#     color="black"
-# )
-# axs.stairs(
-#     meanpdflo_rmshigh_hist.view().value, 
-#     edges=meanpdflo_rmshigh_hist.axes[0].edges,
-#     label="Upper Envelope",
-#     color="black"
-# )
-axs.set_xlim((0, 300))
-axs.set_ylim((0.7, 1.3))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("PDF Deviation to the Nominal")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations_Ratio_MeanPDF.png')
-plt.close()
-# NNPDF31NLO Ratio Plot
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-nnpdf31nlo_lowerratio_hist, nnpdf31nlo_centralratio_hist, nnpdf31nlo_upperratio_hist = at.calc_rms_ratio_hists(
-    weighthist_dict["nnpdf31nlo"], nnpdf31nlo_rmslow_hist, nnpdf31nlo_rmshigh_hist
-) 
-plt.axhline(y=1, color='black', linestyle='-', label="Central Value")
-axs.bar(
-    x=nnpdf31nlo_centralratio_hist.axes[0].centers, 
-    height=(nnpdf31nlo_upperratio_hist.view().value - nnpdf31nlo_lowerratio_hist.view().value), 
-    bottom=nnpdf31nlo_lowerratio_hist.view().value, 
-    width=nnpdf31nlo_centralratio_hist.axes[0].widths, 
-    linewidth=0, 
-    color="green", 
-    alpha=0.25, 
-    label="RMS Deviation"
-)
-# axs.stairs(
-#     nnpdf31lo_central_hist.view().value, 
-#     edges=nnpdf31lo_central_hist.axes[0].edges,
-#     label="Central Value",
-#     color="black",
-#     zorder=3
-# )
-# axs.stairs(
-#     nnpdf31lo_rmslow_hist.view().value, 
-#     edges=nnpdf31lo_rmslow_hist.axes[0].edges,
-#     label="Lower Envelope",
-#     color="black"
-# )
-# axs.stairs(
-#     nnpdf31lo_rmshigh_hist.view().value, 
-#     edges=nnpdf31lo_rmshigh_hist.axes[0].edges,
-#     label="Upper Envelope",
-#     color="black"
-# )
-axs.set_ylim((0.7, 1.3))
-axs.set_xlim((0, 300))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("PDF Deviation to the Nominal")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations_Ratio_NNPDF31LO.png')
-plt.close()
-# MSHT20NLO Ratio Plot
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-msht20nlo_lowerratio_hist, msht20nlo_centralratio_hist, msht20nlo_upperratio_hist = at.calc_rms_ratio_hists(
-    weighthist_dict["msht20nlo"], msht20nlo_rmslow_hist, msht20nlo_rmshigh_hist
-) 
-plt.axhline(y=1, color='black', linestyle='-', label="Central Value")
-axs.bar(
-    x=msht20nlo_centralratio_hist.axes[0].centers, 
-    height=(msht20nlo_upperratio_hist.view().value - msht20nlo_lowerratio_hist.view().value), 
-    bottom=msht20nlo_lowerratio_hist.view().value, 
-    width=msht20nlo_centralratio_hist.axes[0].widths, 
-    linewidth=0, 
-    color="red", 
-    alpha=0.25, 
-    label="RMS Deviation"
-)
-# axs.stairs(
-#     msht20lo_central_hist.view().value, 
-#     edges=msht20lo_central_hist.axes[0].edges,
-#     label="Central Value",
-#     color="black",
-#     zorder=3
-# )
-# axs.stairs(
-#     msht20lo_lowerRMS_hist.view().value, 
-#     edges=msht20lo_lowerRMS_hist.axes[0].edges,
-#     label="Lower Envelope",
-#     color="black"
-# )
-# axs.stairs(
-#     msht20lo_upperRMS_hist.view().value, 
-#     edges=msht20lo_upperRMS_hist.axes[0].edges,
-#     label="Upper Envelope",
-#     color="black"
-# )
-# axs.bar(
-#     x=msht20lo_upperRMS_hist.axes[0].centers, 
-#     height=(msht20lo_upperRMS_hist.view().value - msht20lo_lowerRMS_hist.view().value), 
-#     bottom=msht20lo_upperRMS_hist.view().value, 
-#     width=msht20lo_upperRMS_hist.axes[0].widths, 
-#     # align='edge', 
-#     linewidth=0, 
-#     color="red", 
-#     alpha=0.25, 
-#     # zorder=-1, 
-#     label="NNPDF31NLO Envelope"
-# )
-axs.set_ylim((0.7, 1.3))
-axs.set_xlim((0, 300))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("PDF Deviation to the Nominal")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations_Ratio_MSHT20NLO.png')
-plt.close()
-# CT18NLO Ratio Plot
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-ct18nlo_lowerratio_hist, ct18nlo_centralratio_hist, ct18nlo_upperratio_hist = at.calc_rms_ratio_hists(
-    weighthist_dict["ct18nlo"], ct18nlo_rmslow_hist, ct18nlo_rmshigh_hist
-) 
-pdf4lhc_lowerratio_hist, pdf4lhc_centralratio_hist, pdf4lhc_upperratio_hist = at.calc_rms_ratio_hists(
-    pdf4lhc_central_hist, pdf4lhc_lowerenv_hist, pdf4lhc_upperenv_hist
-)
-plt.axhline(y=1, color='black', linestyle='-', label="Central Value")
-axs.bar(
-    x=ct18nlo_centralratio_hist.axes[0].centers, 
-    height=(ct18nlo_upperratio_hist.view().value - ct18nlo_lowerratio_hist.view().value), 
-    bottom=ct18nlo_lowerratio_hist.view().value, 
-    width=ct18nlo_centralratio_hist.axes[0].widths, 
-    linewidth=0, 
-    color="red", 
-    alpha=0.25, 
-    label="RMS Deviation"
-)
-# axs.stairs(
-#     ct18lo_central_hist.view().value, 
-#     edges=ct18lo_central_hist.axes[0].edges,
-#     label="Central Value",
-#     color="black",
-#     zorder=3
-# )
-# axs.stairs(
-#     ct18lo_lowerRMS_hist.view().value, 
-#     edges=ct18lo_lowerRMS_hist.axes[0].edges,
-#     label="Lower Envelope",
-#     color="black"
-# )
-# axs.stairs(
-#     ct18lo_upperRMS_hist.view().value, 
-#     edges=ct18lo_upperRMS_hist.axes[0].edges,
-#     label="Upper Envelope",
-#     color="black"
-# )
-# axs.bar(
-#     x=ct18lo_upperRMS_hist.axes[0].centers, 
-#     height=(ct18lo_upperRMS_hist.view().value - ct18lo_lowerRMS_hist.view().value), 
-#     bottom=ct18lo_upperRMS_hist.view().value, 
-#     width=ct18lo_upperRMS_hist.axes[0].widths, 
-#     # align='edge', 
-#     linewidth=0, 
-#     color="red", 
-#     alpha=0.25, 
-#     # zorder=-1, 
-#     label="NNPDF31NLO Envelope"
-# )
-axs.set_ylim((0.7, 1.3))
-axs.set_xlim((0, 300))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("PDF Deviation to the Nominal")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations_Ratio_CT18NLO.png')
-plt.close()
-# PDF4LHC Ratio Plot
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-plt.axhline(y=1, color='black', linestyle='-', label="Central Value")
-axs.bar(
-    x=pdf4lhc_centralratio_hist.axes[0].centers,
-    height=(pdf4lhc_upperratio_hist.view().value - pdf4lhc_lowerratio_hist.view().value),
-    bottom=pdf4lhc_lowerratio_hist.view().value,
-    width=pdf4lhc_centralratio_hist.axes[0].widths,
-    linewidth=0,
-    color="purple",
-    alpha=0.25,
-    label="PDF4LHC21 68% CL Envelope"
-)
-axs.set_ylim((0.7, 1.3))
-axs.set_xlim((0, 300))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("PDF Deviation to the Nominal")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-fig.savefig('DiLeptonMassPDFVariations_Ratio_PDF4LHC21.png')
-plt.close()
-# Many Family PDF Plots
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-# Plot NNPDF31NLO
-axs.stairs(
-    weighthist_dict["nnpdf31nlo"].view().value, 
-    edges=weighthist_dict["nnpdf31nlo"].axes[0].edges,
-    label="NNPDF31NLO",
-    color="green"
-)
-# Plot CT18NLO
-axs.stairs(
-    weighthist_dict["ct18nlo"].view().value, 
-    edges=weighthist_dict["ct18nlo"].axes[0].edges,
-    label="CT18NLO",
-    color="blue"
-)
-# Plot MSHT20NLO
-axs.stairs(
-    weighthist_dict["msht20nlo"].view().value, 
-    edges=weighthist_dict["msht20nlo"].axes[0].edges,
-    label="MSHT20NLO",
-    color="red"
-)
-# Plot NLO Mean
-axs.stairs(
-    weighthist_dict["nlo_mean"].view().value, 
-    edges=weighthist_dict["nlo_mean"].axes[0].edges,
-    color="black"
-)
-axs.stairs(
-    pdf4lhc_central_hist.view().value,
-    edges=pdf4lhc_central_hist.axes[0].edges,
-    label="PDF4LHC21",
-    color="purple"
-)
-
-axs.bar(
-    x=weighthist_dict["nlo_mean"].axes[0].centers, 
-    height= 2*weighthist_dict["nlo_mean"].view().variance, 
-    bottom=weighthist_dict["nlo_mean"].view().value - weighthist_dict["nlo_mean"].view().variance, 
-    width=weighthist_dict["nlo_mean"].axes[0].widths, 
-    linewidth=0, 
-    color="black", 
-    alpha=0.25, 
-    zorder=-1, 
-    label="Mean w/ RMS Envelope"
-)
-axs.set_ylim( (0, 75))
-axs.set_xlim((0, 300))
-axs.set_title("PDF Variations")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("$ \\frac{d \\sigma}{d M_{e \\mu}} \\left( \\frac{\\mathrm{fb}}{\\mathrm{GeV}} \\right)$")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations.png')
-plt.close()
-# NNPDF31NLO RMS Plots
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-axs.stairs(
-    nnpdf31nlo_hist_dict["PDFMember0Weight"].view().value, 
-    edges=nnpdf31nlo_hist_dict["PDFMember0Weight"].axes[0].edges,
-    label="NNPDF31NLO",
-    color="green"
-)
-axs.bar(
-    x=nnpdf31nlo_hist_dict["PDFMember0Weight"].axes[0].centers, 
-    height= 2*nnpdf31nlo_hist_dict["PDFMember0Weight"].view().variance, 
-    bottom=(
-        nnpdf31nlo_hist_dict["PDFMember0Weight"].view().value 
-        - nnpdf31nlo_hist_dict["PDFMember0Weight"].view().variance
-    ), 
-    width=nnpdf31nlo_hist_dict["PDFMember0Weight"].axes[0].widths, 
-    linewidth=0, 
-    color="green", 
-    alpha=0.25, 
-    label="NNPDF31NLO RMS Envelope"
-)
-axs.stairs(
-    weighthist_dict["msht20nlo"].view().value, 
-    edges=weighthist_dict["msht20nlo"].axes[0].edges,
-    label="MSHT20LO",
-    color="red"
-)
-axs.stairs(
-    weighthist_dict["ct18nlo"].view().value, 
-    edges=weighthist_dict["ct18nlo"].axes[0].edges,
-    label="CT18LO",
-    color="blue"
-)
-axs.stairs(
-    pdf4lhc_central_hist.view().value,
-    edges=pdf4lhc_central_hist.axes[0].edges,
-    label="PDF4LHC21",
-    color="purple"
-)
-axs.stairs(
-    dilepton_id_mass_pdfreweight_hist.view().value,
-    edges=dilepton_id_mass_pdfreweight_hist.axes[0].edges,
-    label="CT09MCS",
-    color="grey"
-)
-axs.bar(
-    x=pdf4lhc_central_hist.axes[0].centers,
-    height=(pdf4lhc_upperenv_hist.view().value - pdf4lhc_lowerenv_hist.view().value),
-    bottom=pdf4lhc_lowerenv_hist.view().value,
-    width=pdf4lhc_central_hist.axes[0].widths,
-    linewidth=0,
-    color="purple",
-    alpha=0.25,
-    label="PDF4LHC21 68% CL Envelope",
-    zorder=2
-)
-axs.set_ylim( (0, 75))
-axs.set_xlim((0, 300))
-axs.set_title("PDF Variations")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("$ \\frac{d \\sigma}{d M_{e \\mu}} \\left( \\frac{\\mathrm{fb}}{\\mathrm{GeV}} \\right)$")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations_NNPDF31NLO.png')
-plt.close()
-# CT18NLO RMS Plots
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-axs.stairs(
-    nnpdf31nlo_hist_dict["PDFMember0Weight"].view().value, 
-    edges=nnpdf31nlo_hist_dict["PDFMember0Weight"].axes[0].edges,
-    label="NNPDF31NLO",
-    color="green"
-)
-axs.bar(
-    x=ct18nlo_hist_dict["PDFMember0Weight"].axes[0].centers, 
-    height= 2*ct18nlo_hist_dict["PDFMember0Weight"].view().variance, 
-    bottom=(
-        ct18nlo_hist_dict["PDFMember0Weight"].view().value 
-        - ct18nlo_hist_dict["PDFMember0Weight"].view().variance
-    ), 
-    width=ct18nlo_hist_dict["PDFMember0Weight"].axes[0].widths, 
-    linewidth=0, 
-    color="blue", 
-    alpha=0.25, 
-    label="CT18NLO RMS Envelope"
-)
-axs.stairs(
-    weighthist_dict["msht20nlo"].view().value, 
-    edges=weighthist_dict["msht20nlo"].axes[0].edges,
-    label="MSHT20LO",
-    color="red"
-)
-axs.stairs(
-    weighthist_dict["ct18nlo"].view().value, 
-    edges=weighthist_dict["ct18nlo"].axes[0].edges,
-    label="CT18LO",
-    color="blue"
-)
-axs.stairs(
-    pdf4lhc_central_hist.view().value,
-    edges=pdf4lhc_central_hist.axes[0].edges,
-    label="PDF4LHC21",
-    color="purple"
-)
-axs.stairs(
-    dilepton_id_mass_pdfreweight_hist.view().value,
-    edges=dilepton_id_mass_pdfreweight_hist.axes[0].edges,
-    label="CT09MCS",
-    color="grey"
-)
-axs.bar(
-    x=pdf4lhc_central_hist.axes[0].centers,
-    height=(pdf4lhc_upperenv_hist.view().value - pdf4lhc_lowerenv_hist.view().value),
-    bottom=pdf4lhc_lowerenv_hist.view().value,
-    width=pdf4lhc_central_hist.axes[0].widths,
-    linewidth=0,
-    color="purple",
-    alpha=0.25,
-    label="PDF4LHC21 68% CL Envelope",
-    zorder=2
-)
-axs.set_ylim( (0, 75))
-axs.set_xlim((0, 300))
-axs.set_title("PDF Variations")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("$ \\frac{d \\sigma}{d M_{e \\mu}} \\left( \\frac{\\mathrm{fb}}{\\mathrm{GeV}} \\right)$")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations_CT18NLO.png')
-plt.close()
-# MSHT20NLO RMS Plots
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-axs.stairs(
-    msht20nlo_hist_dict["PDFMember0Weight"].view().value, 
-    edges=nnpdf31nlo_hist_dict["PDFMember0Weight"].axes[0].edges,
-    label="NNPDF31NLO",
-    color="green"
-)
-axs.bar(
-    x=msht20nlo_hist_dict["PDFMember0Weight"].axes[0].centers, 
-    height= 2*msht20nlo_hist_dict["PDFMember0Weight"].view().variance, 
-    bottom=(
-        msht20nlo_hist_dict["PDFMember0Weight"].view().value 
-        - msht20nlo_hist_dict["PDFMember0Weight"].view().variance
-    ), 
-    width=msht20nlo_hist_dict["PDFMember0Weight"].axes[0].widths, 
-    linewidth=0, 
-    color="red", 
-    alpha=0.25, 
-    label="MSHT20NLo RMS Envelope"
-)
-axs.stairs(
-    weighthist_dict["msht20nlo"].view().value, 
-    edges=weighthist_dict["msht20nlo"].axes[0].edges,
-    label="MSHT20LO",
-    color="red"
-)
-axs.stairs(
-    weighthist_dict["ct18nlo"].view().value, 
-    edges=weighthist_dict["ct18nlo"].axes[0].edges,
-    label="CT18LO",
-    color="blue"
-)
-axs.stairs(
-    pdf4lhc_central_hist.view().value,
-    edges=pdf4lhc_central_hist.axes[0].edges,
-    label="PDF4LHC21",
-    color="purple"
-)
-axs.stairs(
-    dilepton_id_mass_pdfreweight_hist.view().value,
-    edges=dilepton_id_mass_pdfreweight_hist.axes[0].edges,
-    label="CT09MCS",
-    color="grey"
-)
-axs.bar(
-    x=pdf4lhc_central_hist.axes[0].centers,
-    height=(pdf4lhc_upperenv_hist.view().value - pdf4lhc_lowerenv_hist.view().value),
-    bottom=pdf4lhc_lowerenv_hist.view().value,
-    width=pdf4lhc_central_hist.axes[0].widths,
-    linewidth=0,
-    color="purple",
-    alpha=0.25,
-    label="PDF4LHC21 68% CL Envelope",
-    zorder=2
-)
-axs.set_ylim( (0, 75))
-axs.set_xlim((0, 300))
-axs.set_title("PDF Variations")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("$ \\frac{d \\sigma}{d M_{e \\mu}} \\left( \\frac{\\mathrm{fb}}{\\mathrm{GeV}} \\right)$")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('DiLeptonMassPDFVariations_MSHT20NLO.png')
-plt.close()
-
-# PDF4LHC Replica Variation Plot
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-axs.stairs(
-    weighthist_dict["nnpdf31nlo"].view().value,
-    edges=weighthist_dict["nnpdf31nlo"].axes[0].edges,
-    label="NNPDF31NLO",
-    color="green"
-)
-axs.stairs(
-    weighthist_dict["ct18nlo"].view().value,
-    edges=weighthist_dict["ct18nlo"].axes[0].edges,
-    label="CT18NLO",
-    color="blue"
-)
-axs.stairs(
-    weighthist_dict["msht20nlo"].view().value,
-    edges=weighthist_dict["msht20nlo"].axes[0].edges,
-    label="MSHT20NLO",
-    color="red"
-)
-axs.stairs(
-    pdf4lhc_central_hist.view().value,
-    edges=pdf4lhc_central_hist.axes[0].edges,
-    label="PDF4LHC21 LO RWGT",
-    color="purple",
-    zorder=3
-)
-axs.stairs(
-    dilepton_id_mass_mg5_pdf4lhc.view().value,
-    edges=pdf4lhc_central_hist.axes[0].edges,
-    label="PDF4LHC21 NLO RWGT",
-    color="black",
-    zorder=3
-)
-axs.stairs(
-    dilepton_id_mass_pdfreweight_hist.view().value,
-    edges=dilepton_id_mass_pdfreweight_hist.axes[0].edges,
-    label="CT09MCS",
-    color="grey"
-)
-axs.bar(
-    x=pdf4lhc_central_hist.axes[0].centers,
-    height=(pdf4lhc_upperenv_hist.view().value - pdf4lhc_lowerenv_hist.view().value),
-    bottom=pdf4lhc_lowerenv_hist.view().value,
-    width=pdf4lhc_central_hist.axes[0].widths,
-    linewidth=0,
-    color="purple",
-    alpha=0.25,
-    label="PDF4LHC21 LO RWGT 68% CL Envelope",
-    zorder=4
-)
-axs.set_ylim( (0, 75))
-axs.set_xlim((0, 300))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("$ \\frac{d \\sigma}{d M_{e \\mu}} \\left( \\frac{\\mathrm{fb}}{\\mathrm{GeV}} \\right)$")
-hist_handles, hist_labels = axs.get_legend_handles_labels()
-axs.legend(hist_handles, hist_labels)
-fig.savefig('DiLeptonMassPDFVariations_PDF4LHC21.png')
-plt.close()
+    axis.errorbar(
+        statistical_marker_centers(histogram),
+        histogram.view().value,
+        yerr=np.sqrt(histogram.view().variance),
+        fmt="none",
+        color="black",
+        capsize=3,
+        label="Statistical uncertainty",
+    )
+    if np.array_equal(
+        histogram.axes[0].edges,
+        np.asarray(PDF_BINS, dtype=float),
+    ):
+        axis.set_xlim(0, 300)
+    else:
+        axis.set_xlim(histogram.axes[0].edges[0], histogram.axes[0].edges[-1])
+    axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
+    axis.set_ylabel(CROSS_SECTION_Y_LABEL)
+    axis.legend(fontsize=LEGEND_FONT_SIZE)
+    fig.tight_layout()
+    fig.savefig(output_path)
+    plt.close(fig)
 
 
-# Save Histos in ROOT
-os.chdir(at.find_WW_path() + "/GenLevelStudies/Histograms")
-with uproot.recreate(ofile_name + ".root") as root_file:
-    root_file["DileptonKFactorFine"] = dilepton_id_mass_pdfreweight_hist
-    root_file["DiLeptonMass_LOMean"] = weighthist_dict["nlo_mean"]
-    for weight_name in tree["pdfReweight"].fields:
-        root_file[f"DiLeptonMass_{weight_name}"] = weighthist_dict[f"{weight_name}"]
-    root_file["PDFReweight_Mean_Central"] = pdf_rwgt_hist_central
-    root_file["PDFReweight_PDF4LHC_Central"] = pdf4lhc_rwgt_hist_central
-    root_file["PDFRatio_Mean_LowerRMS"] = meanpdfnlo_lowerratio_hist
-    root_file["PDFRatio_Mean_UpperRMS"] = meanpdfnlo_upperratio_hist
-    root_file["PDFRatio_MSHT20NLO_Central"] = msht20nlo_centralratio_hist
-    root_file["PDFRatio_MSHT20NLO_LowerRMS"] = msht20nlo_lowerratio_hist
-    root_file["PDFRatio_MSHT20NLO_UpperRMS"] = msht20nlo_upperratio_hist
-    root_file["PDFRatio_NNPDF31NLO_Central"] = nnpdf31nlo_centralratio_hist
-    root_file["PDFRatio_NNPDF31NLO_LowerRMS"] = nnpdf31nlo_lowerratio_hist
-    root_file["PDFRatio_NNPDF31NLO_UpperRMS"] = nnpdf31nlo_upperratio_hist
-    root_file["PDFRatio_CT18NLO_Central"] = ct18nlo_centralratio_hist
-    root_file["PDFRatio_CT18NLO_LowerRMS"] = ct18nlo_lowerratio_hist
-    root_file["PDFRatio_CT18NLO_UpperRMS"] = ct18nlo_upperratio_hist
-    root_file["DiLeptonMass_PDF4LHC_Central"] = pdf4lhc_central_hist
-    root_file["DiLeptonMass_PDF4LHC_LowerEnv"] = pdf4lhc_lowerenv_hist
-    root_file["DiLeptonMass_PDF4LHC_UpperEnv"] = pdf4lhc_upperenv_hist
-    root_file["PDFRatio_PDF4LHC_Central"] = pdf4lhc_centralratio_hist
-    root_file["PDFRatio_PDF4LHC_LowerEnv"] = pdf4lhc_lowerratio_hist
-    root_file["PDFRatio_PDF4LHC_UpperEnv"] = pdf4lhc_upperratio_hist
+def plot_pdf_reweight_histogram(histogram, output_path):
+    """Plot the PDF4LHC21-over-CT09MCS reweight factor.
 
-# Save histograms
-os.chdir(at.find_WW_path() + "/GenLevelStudies/Histograms")
-pickle_dict = {
-    "DiLeptonMassRough": [dilepton_id_mass_rghbin_hist],
-    "DileptonMassFine": [dilepton_id_mass_finebin_hist],
-    "DileptonpdfReweightFine": [dilepton_id_mass_pdfreweight_hist],
-    "OS__NormalID_DiLeptonMassSystematics_": [dilepton_id_mass_pdfreweight_hist],
-    "DiLeptonMass_LOMean": [weighthist_dict["nlo_mean"]],
-    "PDFReweight_Mean_Central": [pdf_rwgt_hist_central],
-    "PDFReweight_PDF4LHC_Central": [pdf4lhc_rwgt_hist_central],
-    "PDFRatio_Mean_LowerRMS": [meanpdfnlo_lowerratio_hist],
-    "PDFRatio_Mean_UpperRMS": [meanpdfnlo_upperratio_hist],
-    "PDFRatio_MSHT20NLO_Central": [msht20nlo_centralratio_hist],
-    "PDFRatio_MSHT20NLO_LowerRMS": [msht20nlo_lowerratio_hist],
-    "PDFRatio_MSHT20NLO_UpperRMS": [msht20nlo_upperratio_hist],
-    "PDFRatio_NNPDF31NLO_Central": [nnpdf31nlo_centralratio_hist],
-    "PDFRatio_NNPDF31NLO_LowerRMS": [nnpdf31nlo_lowerratio_hist],
-    "PDFRatio_NNPDF31NLO_UpperRMS": [nnpdf31nlo_upperratio_hist],
-    "PDFRatio_CT18NLO_Central": [ct18nlo_centralratio_hist],
-    "PDFRatio_CT18NLO_LowerRMS": [ct18nlo_lowerratio_hist],
-    "PDFRatio_CT18NLO_UpperRMS": [ct18nlo_upperratio_hist],
-    "DiLeptonMass_PDF4LHC_Central": [pdf4lhc_central_hist],
-    "DiLeptonMass_PDF4LHC_LowerEnv": [pdf4lhc_lowerenv_hist],
-    "DiLeptonMass_PDF4LHC_UpperEnv": [pdf4lhc_upperenv_hist],
-    "PDFRatio_PDF4LHC_Central": [pdf4lhc_centralratio_hist],
-    "PDFRatio_PDF4LHC_LowerEnv": [pdf4lhc_lowerratio_hist],
-    "PDFRatio_PDF4LHC_UpperEnv": [pdf4lhc_upperratio_hist],
-    "DileptonpdfReweightProfile": [dilepton_id_mass_pdfreweight_profilehist],
-}
-with open(ofile_name + ".pkl", "wb") as f:
-    pickle.dump(pickle_dict, f)
+    Args:
+        histogram (bh.Histogram): Central reweight ratio with statistical
+            variance.
+        output_path (str): Destination PNG path.
+    """
+
+    fig, axis = plt.subplots()
+    axis.stairs(
+        histogram.view().value,
+        histogram.axes[0].edges,
+        label="PDF4LHC21 / CT09MCS",
+        color="purple",
+        linewidth=2,
+    )
+    axis.errorbar(
+        statistical_marker_centers(histogram),
+        histogram.view().value,
+        yerr=np.sqrt(histogram.view().variance),
+        fmt="none",
+        color="purple",
+        capsize=3,
+        label="Statistical uncertainty",
+    )
+    axis.set_xlim(0, 300)
+    axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
+    axis.set_ylabel("PDF reweight factor")
+    axis.legend(fontsize=LEGEND_FONT_SIZE)
+    fig.tight_layout()
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_ct09_histogram(histogram, output_path):
+    """Plot the normalized CT09MCS reference spectrum.
+
+    Args:
+        histogram (bh.Histogram): Normalized CT09MCS spectrum.
+        output_path (str): Destination PNG path.
+    """
+
+    fig, axis = plt.subplots()
+    axis.stairs(
+        histogram.view().value,
+        histogram.axes[0].edges,
+        label="CT09MCS",
+        color="black",
+        linewidth=2,
+    )
+    axis.errorbar(
+        statistical_marker_centers(histogram),
+        histogram.view().value,
+        yerr=np.sqrt(histogram.view().variance),
+        fmt="none",
+        color="black",
+        capsize=3,
+        label="Statistical uncertainty",
+    )
+    axis.set_xlim(0, 300)
+    axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
+    axis.set_ylabel(CROSS_SECTION_Y_LABEL)
+    axis.legend(fontsize=LEGEND_FONT_SIZE)
+    fig.tight_layout()
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_born_bare_comparison(born_histogram, bare_histogram, output_path):
+    """Plot inclusive Born and Bare dilepton masses with a ratio panel.
+
+    Args:
+        born_histogram (bh.Histogram): Inclusive Born-level mass histogram.
+        bare_histogram (bh.Histogram): Inclusive Bare-level mass histogram.
+        output_path (str): Destination PNG path.
+    """
+
+    edges = born_histogram.axes[0].edges
+    born_values = born_histogram.view().value
+    bare_values = bare_histogram.view().value
+    bare_to_born = np.divide(
+        bare_values,
+        born_values,
+        out=np.full_like(bare_values, np.nan, dtype=float),
+        where=born_values != 0,
+    )
+
+    fig, (spectrum_axis, ratio_axis) = plt.subplots(
+        2,
+        1,
+        sharex=True,
+        constrained_layout=True,
+        gridspec_kw={"height_ratios": [3, 1]},
+    )
+    spectrum_axis.stairs(born_values, edges, label="Born leptons", color="black")
+    spectrum_axis.stairs(bare_values, edges, label="Bare leptons", color="teal")
+    spectrum_axis.set_ylabel(CROSS_SECTION_Y_LABEL)
+    spectrum_axis.legend(fontsize=LEGEND_FONT_SIZE)
+
+    ratio_axis.axhline(1.0, color="black", linewidth=1)
+    ratio_axis.stairs(bare_to_born, edges, color="teal")
+    ratio_axis.set_xlabel(r"$m_{\ell\ell}$ [GeV]")
+    ratio_axis.set_ylabel("Bare / Born")
+    ratio_axis.set_ylim(0.5, 1.5)
+    ratio_axis.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="upper"))
+    spectrum_axis.set_xlim(20, 306)
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def build_output_histograms(
+    general_histograms,
+    pdf_results,
+    ct09_raw_histogram,
+    ct09_central_histogram,
+):
+    """Create the public histogram mapping for ROOT and pickle outputs.
+
+    Args:
+        general_histograms (dict[str, bh.Histogram]): Nominal and inclusive
+            histograms.
+        pdf_results (dict): Calculated PDF confidence bands and ratios.
+        ct09_raw_histogram (bh.Histogram): Raw CT09MCS weighted spectrum.
+        ct09_central_histogram (bh.Histogram): Normalized CT09MCS spectrum.
+
+    Returns:
+        dict[str, bh.Histogram]: Public output name to histogram mapping.
+    """
+
+    output_histograms = {
+        "DiLeptonMassRough": general_histograms["rough"],
+        "DileptonMassFine": general_histograms["fine"],
+        "DileptonKFactorFine": general_histograms["nominal"],
+        "OS__NormalID_DiLeptonMassSystematics_": general_histograms["nominal"],
+        "DiLeptonMass_BornInclusive": general_histograms["born_inclusive"],
+        "DiLeptonMass_BareInclusive": general_histograms["bare_inclusive"],
+        "DiLeptonMassGeneralNominal": general_histograms["nominal"],
+        "DiLeptonMass_CT09MCS_RawWeight": ct09_raw_histogram,
+        "DiLeptonMass_CT09MCS_Central": ct09_central_histogram,
+        "PDFReweight_PDF4LHC21OverCT09MCS": (
+            pdf_results["PDF4LHC21"]["ct09_reweight"]
+        ),
+    }
+    for family in PDF_FAMILIES:
+        central, lower, upper = pdf_results[family]["band"]
+        lower_ratio, central_ratio, upper_ratio = pdf_results[family]["ratio"]
+        output_histograms.update(
+            {
+                f"DiLeptonMass_{family}_Central": central,
+                f"DiLeptonMass_{family}_Lower68CL": lower,
+                f"DiLeptonMass_{family}_Upper68CL": upper,
+                f"DiLeptonMass_{family}_Statistical": (
+                    pdf_results[family]["statistical"]
+                ),
+                f"PDFRatio_{family}_Central": central_ratio,
+                f"PDFRatio_{family}_Lower68CL": lower_ratio,
+                f"PDFRatio_{family}_Upper68CL": upper_ratio,
+            }
+        )
+    return output_histograms
+
+
+def save_outputs(output_name, output_histograms):
+    """Write ROOT and pickle histogram outputs.
+
+    Args:
+        output_name (str): Base name for output files.
+        output_histograms (dict[str, bh.Histogram]): Histograms to write.
+
+    Returns:
+        tuple[str, str]: ROOT and pickle output paths.
+    """
+
+    histogram_folder = os.path.join(at.find_WW_path(), "GenLevelStudies", "Histograms")
+    os.makedirs(histogram_folder, exist_ok=True)
+    root_path = os.path.join(histogram_folder, f"{output_name}.root")
+    pickle_path = os.path.join(histogram_folder, f"{output_name}.pkl")
+
+    with uproot.recreate(root_path) as root_file:
+        for name, histogram in output_histograms.items():
+            root_file[name] = histogram
+    with open(pickle_path, "wb") as output_file:
+        pickle.dump(
+            {name: [histogram] for name, histogram in output_histograms.items()},
+            output_file,
+        )
+    return root_path, pickle_path
+
+
+def main():
+    """Run the WW PDF-reweight analysis from command-line arguments."""
+
+    parser = at.Parser(sys.argv[1:])
+    args = parser.args
+    file_names = [input_file.name for input_file in args.input_files]
+    scale_factor = 1.0 if args.cross_section is False else args.cross_section
+
+    pdf_members, ct09_branch = inspect_pdf_schema(file_names)
+    general_histograms, member_accumulators, ct09_raw_histogram = (
+        initialize_histograms(pdf_members)
+    )
+    total_events, selected_events = fill_histograms(
+        file_names,
+        scale_factor,
+        general_histograms,
+        member_accumulators,
+        ct09_raw_histogram,
+        ct09_branch,
+        args.debug,
+    )
+    pdf_results, ct09_central_histogram, pdf4lhc21_cross_section = (
+        calculate_pdf_results(
+            member_accumulators,
+            general_histograms["nominal"],
+            ct09_raw_histogram,
+        )
+    )
+
+    figure_folder = at.create_folder_path(args.output, args.testing)
+    plot_central_comparison(
+        pdf_results,
+        ct09_central_histogram,
+        os.path.join(figure_folder, "DiLeptonMassPDFCentralComparison.png"),
+    )
+    for family in PDF_FAMILIES:
+        plot_pdf_family(family, pdf_results, figure_folder)
+    plot_born_bare_comparison(
+        general_histograms["born_inclusive"],
+        general_histograms["bare_inclusive"],
+        os.path.join(figure_folder, "DiLeptonMass_BornVsBare.png"),
+    )
+    plot_general_histogram(
+        general_histograms["rough"],
+        os.path.join(figure_folder, "DiLeptonMassGeneralRough.png"),
+    )
+    plot_general_histogram(
+        general_histograms["fine"],
+        os.path.join(figure_folder, "DiLeptonMassGeneralFine.png"),
+    )
+    plot_general_histogram(
+        general_histograms["nominal"],
+        os.path.join(figure_folder, "DiLeptonMassGeneralNominal.png"),
+    )
+    plot_ct09_histogram(
+        ct09_central_histogram,
+        os.path.join(figure_folder, "DiLeptonMassPDFVariations_CT09MCS.png"),
+    )
+    plot_pdf_reweight_histogram(
+        pdf_results["PDF4LHC21"]["ct09_reweight"],
+        os.path.join(
+            figure_folder,
+            "PDFReweight_PDF4LHC21OverCT09MCS.png",
+        ),
+    )
+
+    output_histograms = build_output_histograms(
+        general_histograms,
+        pdf_results,
+        ct09_raw_histogram,
+        ct09_central_histogram,
+    )
+    root_path, pickle_path = save_outputs(args.output, output_histograms)
+    pdf4lhc21_central, pdf4lhc21_lower, pdf4lhc21_upper = (
+        pdf4lhc21_cross_section
+    )
+    _, pdf4lhc21_statistical_uncertainty = (
+        integrated_value_and_statistical_uncertainty(
+            pdf_results["PDF4LHC21"]["statistical"]
+        )
+    )
+    ct09_cross_section, _ = integrated_value_and_statistical_uncertainty(
+        ct09_central_histogram
+    )
+
+    print(f"Input events: {total_events}")
+    print(f"Selected events: {selected_events}")
+    print(f"Constant cross-section weight: {scale_factor}")
+    for family in PDF_FAMILIES:
+        central = pdf_results[family]["band"][0]
+        print(f"{family} central weighted yield: {central.sum(flow=True).value}")
+    print(
+        "PDF4LHC21 normalized cross-section central value: "
+        f"{pdf4lhc21_central} +/- {pdf4lhc21_statistical_uncertainty} fb "
+        "(statistical)"
+    )
+    print(
+        "PDF4LHC21 68% CL cross-section lower bound: "
+        f"{pdf4lhc21_lower} fb"
+    )
+    print(
+        "PDF4LHC21 68% CL cross-section upper bound: "
+        f"{pdf4lhc21_upper} fb"
+    )
+    print(f"CT09MCS normalized cross-section: {ct09_cross_section} fb")
+    print(f"Figures: {figure_folder}")
+    print(f"ROOT output: {root_path}")
+    print(f"Pickle output: {pickle_path}")
+    print(
+        "Run with: conda run -n hep python "
+        "analysis_pdfreweight_WW_MG5_NLO.py INPUT.root -p -o OUTPUT_NAME"
+    )
+
+
+if __name__ == "__main__":
+    main()
+
