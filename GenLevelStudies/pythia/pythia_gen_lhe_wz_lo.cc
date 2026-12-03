@@ -1,6 +1,6 @@
 /**
  * @file pythia_gen_lhe_wz_lo.cc
- * @brief Shower unmatched LO WZ LHE events and store direct boson daughters.
+ * @brief Shower unmatched LO WZ events and store born and bare leptons.
  *
  * Compile from the repository root with:
  * @code{.sh}
@@ -96,9 +96,11 @@ class WzLoSelector : public pythia_lhe::EventSelector {
   /** Enables analysis-compatible LO PDF-weight aliases. */
   bool useLoWeightAliases() const override { return true; }
 
-  /** Returns the WZ analysis particle-branch names in output order. */
+  /** Returns born and bare WZ particle-branch names in output order. */
   std::vector<std::string> particleBranchNames() const override {
-    return std::vector<std::string>{"Z_lminus", "Z_lplus", "W_lepton"};
+    return std::vector<std::string>{"BornZ_lminus", "BornZ_lplus",
+                                    "BornW_lepton", "BareZ_lminus",
+                                    "BareZ_lplus", "BareW_lepton"};
   }
 
   /**
@@ -106,7 +108,8 @@ class WzLoSelector : public pythia_lhe::EventSelector {
    *
    * Args:
    *   event: Complete Pythia event record.
-   *   selected: Output Z-minus, Z-plus, and W-lepton indices.
+   *   selected: Output born Z-minus, Z-plus, and W-lepton indices followed by
+   *     their last same-PDG descendants.
    *   failureReason: Explanation when histories or daughters are ambiguous.
    *
    * Returns:
@@ -144,8 +147,11 @@ class WzLoSelector : public pythia_lhe::EventSelector {
     const int wLepton = wDaughters.minusCount == 1
                             ? wDaughters.minus
                             : wDaughters.plus;
-    selected.indices = std::vector<int>{zDaughters.minus, zDaughters.plus,
-                                        wLepton};
+    selected.indices =
+        std::vector<int>{zDaughters.minus, zDaughters.plus, wLepton,
+                         pythia_lhe::lastSameIdCopy(event, zDaughters.minus),
+                         pythia_lhe::lastSameIdCopy(event, zDaughters.plus),
+                         pythia_lhe::lastSameIdCopy(event, wLepton)};
     return true;
   }
 };
@@ -166,3 +172,4 @@ int main(int argc, char* argv[]) {
   const WzLoSelector selector;
   return pythia_lhe::run(argc, argv, selector);
 }
+

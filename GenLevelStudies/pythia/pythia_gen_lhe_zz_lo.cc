@@ -1,6 +1,6 @@
 /**
  * @file pythia_gen_lhe_zz_lo.cc
- * @brief Shower unmatched LO ZZ LHE events and store direct Z daughters.
+ * @brief Shower unmatched LO ZZ events and store born and bare leptons.
  *
  * Compile from the repository root with:
  * @code{.sh}
@@ -97,10 +97,12 @@ class ZzLoSelector : public pythia_lhe::EventSelector {
   /** Enables analysis-compatible LO PDF-weight aliases. */
   bool useLoWeightAliases() const override { return true; }
 
-  /** Returns the ZZ analysis particle-branch names in output order. */
+  /** Returns born and bare ZZ particle-branch names in output order. */
   std::vector<std::string> particleBranchNames() const override {
-    return std::vector<std::string>{"Z1_lminus", "Z1_lplus",
-                                    "Z2_lminus", "Z2_lplus"};
+    return std::vector<std::string>{"BornZ1_lminus", "BornZ1_lplus",
+                                    "BornZ2_lminus", "BornZ2_lplus",
+                                    "BareZ1_lminus", "BareZ1_lplus",
+                                    "BareZ2_lminus", "BareZ2_lplus"};
   }
 
   /**
@@ -108,7 +110,8 @@ class ZzLoSelector : public pythia_lhe::EventSelector {
    *
    * Args:
    *   event: Complete Pythia event record.
-   *   selected: Output Z1-minus, Z1-plus, Z2-minus, and Z2-plus indices.
+   *   selected: Output born Z1-minus, Z1-plus, Z2-minus, and Z2-plus indices
+   *     followed by their last same-PDG descendants.
    *   failureReason: Explanation when two unique histories are unavailable.
    *
    * Returns:
@@ -148,9 +151,13 @@ class ZzLoSelector : public pythia_lhe::EventSelector {
                 }
                 return first.z < second.z;
               });
-    selected.indices =
-        std::vector<int>{candidates[0].minus, candidates[0].plus,
-                         candidates[1].minus, candidates[1].plus};
+    selected.indices = std::vector<int>{
+        candidates[0].minus, candidates[0].plus,
+        candidates[1].minus, candidates[1].plus,
+        pythia_lhe::lastSameIdCopy(event, candidates[0].minus),
+        pythia_lhe::lastSameIdCopy(event, candidates[0].plus),
+        pythia_lhe::lastSameIdCopy(event, candidates[1].minus),
+        pythia_lhe::lastSameIdCopy(event, candidates[1].plus)};
     return true;
   }
 };
@@ -171,3 +178,4 @@ int main(int argc, char* argv[]) {
   const ZzLoSelector selector;
   return pythia_lhe::run(argc, argv, selector);
 }
+
