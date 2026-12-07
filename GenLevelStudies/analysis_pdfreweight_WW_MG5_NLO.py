@@ -11,7 +11,6 @@ Example:
 
 # Standard library packages
 import os
-import pickle
 import sys
 
 # Third-party packages
@@ -87,7 +86,7 @@ def make_weight_histogram(axis):
         bh.Histogram: Empty histogram with weighted storage.
     """
 
-    return bh.Histogram(axis, storage=bh.storage.Weight())
+    return at.make_weight_histogram(axis)
 
 
 def pdf_member_number(field_name):
@@ -103,13 +102,7 @@ def pdf_member_number(field_name):
         ValueError: If the field does not follow the required naming scheme.
     """
 
-    prefix = "PDFMember"
-    if not field_name.startswith(prefix):
-        raise ValueError(f"Unrecognized PDF member field: {field_name}")
-    member_text = field_name[len(prefix):]
-    if not member_text.isdigit():
-        raise ValueError(f"Unrecognized PDF member field: {field_name}")
-    return int(member_text)
+    return at.pdf_member_number(field_name)
 
 
 def inspect_pdf_schema(file_names):
@@ -200,15 +193,10 @@ def initialize_histograms(pdf_members):
         "born_inclusive": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
         "bare_inclusive": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
     }
-    num_pdf_bins_with_flow = len(PDF_BINS) + 1
-    member_accumulators = {
-        family: {
-            "members": list(members),
-            "sumw": np.zeros((len(members), num_pdf_bins_with_flow)),
-            "central_sumw2": np.zeros(num_pdf_bins_with_flow),
-        }
-        for family, members in pdf_members.items()
-    }
+    member_accumulators = at.initialize_pdf_member_accumulators(
+        pdf_members,
+        PDF_BINS,
+    )
     ct09_histogram = make_weight_histogram(bh.axis.Variable(PDF_BINS))
     return general_histograms, member_accumulators, ct09_histogram
 
@@ -226,16 +214,7 @@ def accumulate_weighted_bins(values, weights, edges):
         overflow.
     """
 
-    values_array = np.asarray(values, dtype=float)
-    weights_array = np.asarray(weights, dtype=float)
-    if values_array.shape != weights_array.shape:
-        raise ValueError("Values and weights must have matching shapes.")
-    bin_indices = np.searchsorted(edges, values_array, side="right")
-    return np.bincount(
-        bin_indices,
-        weights=weights_array,
-        minlength=len(edges) + 1,
-    ).astype(float)
+    return at.accumulate_weighted_bins(values, weights, edges)
 
 
 def histogram_from_flow_values(axis, values, variances=None):
@@ -253,19 +232,7 @@ def histogram_from_flow_values(axis, values, variances=None):
         ValueError: If an input array does not match the histogram shape.
     """
 
-    histogram = make_weight_histogram(axis)
-    histogram_values = np.asarray(values, dtype=float)
-    if histogram_values.shape != histogram.view(flow=True).value.shape:
-        raise ValueError("Histogram values do not match the requested axis.")
-    histogram.view(flow=True).value[...] = histogram_values
-    if variances is None:
-        histogram.view(flow=True).variance[...] = 0.0
-    else:
-        histogram_variances = np.asarray(variances, dtype=float)
-        if histogram_variances.shape != histogram_values.shape:
-            raise ValueError("Histogram variances do not match the values.")
-        histogram.view(flow=True).variance[...] = histogram_variances
-    return histogram
+    return at.histogram_from_flow_values(axis, values, variances)
 
 
 def fill_histograms(
@@ -329,15 +296,18 @@ def fill_histograms(
             if set(pdf_record.fields) != set(accumulator["members"]):
                 raise ValueError(f"PDF member fields changed within family {family}.")
             for member_index, member in enumerate(accumulator["members"]):
-                selected_weights = ak.to_numpy(
-                    pdf_record[member][selection_mask] * scale_factor
-                )
+                member_weights = ak.to_numpy(pdf_record[member][selection_mask])
+                selected_weights = member_weights * scale_factor
                 accumulator["sumw"][member_index] += accumulate_weighted_bins(
                     selected_mass_values,
                     selected_weights,
                     pdf_edges,
                 )
                 if member_index == 0:
+                    accumulator["central_profile"].fill(
+                        selected_mass_values,
+                        sample=member_weights,
+                    )
                     accumulator["central_sumw2"] += accumulate_weighted_bins(
                         selected_mass_values,
                         np.square(selected_weights),
@@ -420,6 +390,14 @@ def calculate_pdf_results(member_accumulators, general_histogram, ct09_histogram
         results[family] = {
             "band": band,
             "ratio": at.calc_pdf_ratio_hists(*band),
+            "central_member_raw": histogram_from_flow_values(
+                bh.axis.Variable(PDF_BINS),
+                member_values[0],
+                accumulator["central_sumw2"],
+            ),
+            "central_member_profile": at.profile_to_weight_histogram(
+                accumulator["central_profile"]
+            ),
             "statistical": statistical_histogram,
         }
         if family == "PDF4LHC21":
@@ -457,7 +435,7 @@ def step_values(values):
         np.ndarray: Values with the final bin repeated once.
     """
 
-    return np.append(values, values[-1])
+    return at.step_values(values)
 
 
 def statistical_marker_centers(histogram):
@@ -474,13 +452,11 @@ def statistical_marker_centers(histogram):
         np.ndarray: Marker positions for the regular bins.
     """
 
-    centers = np.asarray(histogram.axes[0].centers, dtype=float).copy()
-    if np.array_equal(
-        histogram.axes[0].edges,
-        np.asarray(PDF_BINS, dtype=float),
-    ):
-        centers[-1] = NOMINAL_STATISTICAL_LAST_X
-    return centers
+    return at.statistical_marker_centers(
+        histogram,
+        nominal_bins=PDF_BINS,
+        last_x=NOMINAL_STATISTICAL_LAST_X,
+    )
 
 
 def integrated_value_and_statistical_uncertainty(histogram):
@@ -494,8 +470,7 @@ def integrated_value_and_statistical_uncertainty(histogram):
         tuple[float, float]: Integrated value and statistical uncertainty.
     """
 
-    integral = histogram.sum(flow=True)
-    return float(integral.value), float(np.sqrt(max(integral.variance, 0.0)))
+    return at.integrated_value_and_statistical_uncertainty(histogram)
 
 
 def plot_central_comparison(pdf_results, ct09_histogram, output_path):
@@ -508,6 +483,17 @@ def plot_central_comparison(pdf_results, ct09_histogram, output_path):
     """
 
     fig, axis = plt.subplots()
+    pdf4lhc21 = pdf_results["PDF4LHC21"]["band"]
+    pdf4lhc21_settings = PDF_FAMILIES["PDF4LHC21"]
+    axis.fill_between(
+        pdf4lhc21[0].axes[0].edges,
+        step_values(pdf4lhc21[1].view().value),
+        step_values(pdf4lhc21[2].view().value),
+        step="post",
+        color=pdf4lhc21_settings["color"],
+        alpha=0.25,
+        label="PDF4LHC21 68% CL ordered interval",
+    )
     axis.stairs(
         ct09_histogram.view().value,
         ct09_histogram.axes[0].edges,
@@ -523,7 +509,7 @@ def plot_central_comparison(pdf_results, ct09_histogram, output_path):
             label=settings["label"],
             color=settings["color"],
         )
-    axis.set_xlim(0, 300)
+    axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
     axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
     axis.set_ylabel(CROSS_SECTION_Y_LABEL)
     axis.legend(fontsize=LEGEND_FONT_SIZE)
@@ -573,7 +559,7 @@ def plot_pdf_family(family, pdf_results, output_folder):
         capsize=3,
         label="Statistical uncertainty",
     )
-    axis.set_xlim(0, 300)
+    axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
     axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
     axis.set_ylabel(CROSS_SECTION_Y_LABEL)
     axis.legend(fontsize=LEGEND_FONT_SIZE)
@@ -599,8 +585,14 @@ def plot_pdf_family(family, pdf_results, output_folder):
         alpha=0.25,
         label=settings["method_label"],
     )
-    axis.set_xlim(0, 300)
-    axis.set_ylim(0.7, 1.3)
+    axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
+    axis.set_ylim(
+        *at.centered_ratio_limits(
+            lower_values,
+            central_values,
+            upper_values,
+        )
+    )
     axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
     axis.set_ylabel(f"Variation / {settings['label']} central")
     axis.legend(fontsize=LEGEND_FONT_SIZE)
@@ -638,13 +630,7 @@ def plot_general_histogram(histogram, output_path):
         capsize=3,
         label="Statistical uncertainty",
     )
-    if np.array_equal(
-        histogram.axes[0].edges,
-        np.asarray(PDF_BINS, dtype=float),
-    ):
-        axis.set_xlim(0, 300)
-    else:
-        axis.set_xlim(histogram.axes[0].edges[0], histogram.axes[0].edges[-1])
+    axis.set_xlim(histogram.axes[0].edges[0], at.DILEPTON_MASS_PLOT_MAX)
     axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
     axis.set_ylabel(CROSS_SECTION_Y_LABEL)
     axis.legend(fontsize=LEGEND_FONT_SIZE)
@@ -662,9 +648,23 @@ def plot_pdf_reweight_histogram(histogram, output_path):
         output_path (str): Destination PNG path.
     """
 
+    values = histogram.view().value
+    standard_deviation = np.sqrt(histogram.view().variance)
+    populated_bins = (values != 0) | (standard_deviation != 0)
+    visible_values = np.where(populated_bins, values, np.nan)
+    visible_lower = np.where(
+        populated_bins,
+        values - standard_deviation,
+        np.nan,
+    )
+    visible_upper = np.where(
+        populated_bins,
+        values + standard_deviation,
+        np.nan,
+    )
     fig, axis = plt.subplots()
     axis.stairs(
-        histogram.view().value,
+        visible_values,
         histogram.axes[0].edges,
         label="PDF4LHC21 / CT09MCS",
         color="purple",
@@ -672,14 +672,21 @@ def plot_pdf_reweight_histogram(histogram, output_path):
     )
     axis.errorbar(
         statistical_marker_centers(histogram),
-        histogram.view().value,
-        yerr=np.sqrt(histogram.view().variance),
+        visible_values,
+        yerr=standard_deviation,
         fmt="none",
         color="purple",
         capsize=3,
         label="Statistical uncertainty",
     )
-    axis.set_xlim(0, 300)
+    axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
+    axis.set_ylim(
+        *at.centered_ratio_limits(
+            visible_lower,
+            visible_values,
+            visible_upper,
+        )
+    )
     axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
     axis.set_ylabel("PDF reweight factor")
     axis.legend(fontsize=LEGEND_FONT_SIZE)
@@ -713,7 +720,7 @@ def plot_ct09_histogram(histogram, output_path):
         capsize=3,
         label="Statistical uncertainty",
     )
-    axis.set_xlim(0, 300)
+    axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
     axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
     axis.set_ylabel(CROSS_SECTION_Y_LABEL)
     axis.legend(fontsize=LEGEND_FONT_SIZE)
@@ -759,7 +766,7 @@ def plot_born_bare_comparison(born_histogram, bare_histogram, output_path):
     ratio_axis.set_ylabel("Bare / Born")
     ratio_axis.set_ylim(0.5, 1.5)
     ratio_axis.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="upper"))
-    spectrum_axis.set_xlim(20, 306)
+    spectrum_axis.set_xlim(20, at.DILEPTON_MASS_PLOT_MAX)
     fig.savefig(output_path)
     plt.close(fig)
 
@@ -808,6 +815,12 @@ def build_output_histograms(
                 f"DiLeptonMass_{family}_Statistical": (
                     pdf_results[family]["statistical"]
                 ),
+                f"DiLeptonMass_{family}_CentralMemberRawWeight": (
+                    pdf_results[family]["central_member_raw"]
+                ),
+                f"DiLeptonMass_{family}_CentralMemberWeightProfile": (
+                    pdf_results[family]["central_member_profile"]
+                ),
                 f"PDFRatio_{family}_Central": central_ratio,
                 f"PDFRatio_{family}_Lower68CL": lower_ratio,
                 f"PDFRatio_{family}_Upper68CL": upper_ratio,
@@ -827,20 +840,7 @@ def save_outputs(output_name, output_histograms):
         tuple[str, str]: ROOT and pickle output paths.
     """
 
-    histogram_folder = os.path.join(at.find_WW_path(), "GenLevelStudies", "Histograms")
-    os.makedirs(histogram_folder, exist_ok=True)
-    root_path = os.path.join(histogram_folder, f"{output_name}.root")
-    pickle_path = os.path.join(histogram_folder, f"{output_name}.pkl")
-
-    with uproot.recreate(root_path) as root_file:
-        for name, histogram in output_histograms.items():
-            root_file[name] = histogram
-    with open(pickle_path, "wb") as output_file:
-        pickle.dump(
-            {name: [histogram] for name, histogram in output_histograms.items()},
-            output_file,
-        )
-    return root_path, pickle_path
+    return at.save_histogram_outputs(output_name, output_histograms)
 
 
 def main():
@@ -880,6 +880,27 @@ def main():
     )
     for family in PDF_FAMILIES:
         plot_pdf_family(family, pdf_results, figure_folder)
+        settings = PDF_FAMILIES[family]
+        at.plot_pdf_central_member(
+            pdf_results[family]["central_member_raw"],
+            settings["label"],
+            settings["color"],
+            os.path.join(
+                figure_folder,
+                f"DiLeptonMassPDFCentralMemberRawWeight_{family}.png",
+            ),
+            PDF_BINS,
+        )
+        at.plot_pdf_central_member_profile(
+            pdf_results[family]["central_member_profile"],
+            settings["label"],
+            settings["color"],
+            os.path.join(
+                figure_folder,
+                f"DiLeptonMassPDFCentralMemberWeightProfile_{family}.png",
+            ),
+            PDF_BINS,
+        )
     plot_born_bare_comparison(
         general_histograms["born_inclusive"],
         general_histograms["bare_inclusive"],
@@ -959,4 +980,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

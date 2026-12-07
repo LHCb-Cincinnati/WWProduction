@@ -56,7 +56,7 @@ SCALE_RATIO_Y_HALF_RANGE = 0.2
 def make_weight_histogram(axis):
     """Create an empty one-dimensional weighted histogram."""
 
-    return bh.Histogram(axis, storage=bh.storage.Weight())
+    return at.make_weight_histogram(axis)
 
 
 def parse_lhe_scale_token(token):
@@ -247,19 +247,7 @@ def fill_histograms(
 def histogram_from_flow_values(axis, values, variances=None):
     """Create a weighted histogram from arrays that include flow bins."""
 
-    histogram = make_weight_histogram(axis)
-    histogram_values = np.asarray(values, dtype=float)
-    if histogram.view(flow=True).value.shape != histogram_values.shape:
-        raise ValueError("Histogram values do not match the requested axis.")
-    histogram.view(flow=True).value[...] = histogram_values
-    if variances is None:
-        histogram.view(flow=True).variance[...] = 0.0
-    else:
-        histogram_variances = np.asarray(variances, dtype=float)
-        if histogram_variances.shape != histogram_values.shape:
-            raise ValueError("Histogram variances do not match the values.")
-        histogram.view(flow=True).variance[...] = histogram_variances
-    return histogram
+    return at.histogram_from_flow_values(axis, values, variances)
 
 
 def calculate_scale_results(
@@ -334,24 +322,23 @@ def calculate_scale_results(
 def statistical_marker_centers(histogram):
     """Return plotting centers, moving the wide nominal final bin to 250 GeV."""
 
-    centers = np.asarray(histogram.axes[0].centers, dtype=float).copy()
-    if np.array_equal(histogram.axes[0].edges, np.asarray(NOMINAL_BINS)):
-        centers[-1] = NOMINAL_STATISTICAL_LAST_X
-    return centers
+    return at.statistical_marker_centers(
+        histogram,
+        nominal_bins=NOMINAL_BINS,
+        last_x=NOMINAL_STATISTICAL_LAST_X,
+    )
 
 
 def integrated_value_and_statistical_uncertainty(histogram):
     """Integrate all bins and combine stored statistical variances."""
 
-    view = histogram.view(flow=True)
-    return float(np.sum(view.value)), float(np.sqrt(np.sum(view.variance)))
+    return at.integrated_value_and_statistical_uncertainty(histogram)
 
 
 def step_values(values):
     """Extend regular-bin values for Matplotlib step-filled bands."""
 
-    values = np.asarray(values, dtype=float)
-    return np.append(values, values[-1])
+    return at.step_values(values)
 
 
 def symmetric_ratio_limits(half_range=SCALE_RATIO_Y_HALF_RANGE):
@@ -386,7 +373,7 @@ def plot_general_histogram(histogram, output_path):
         capsize=3,
         label="Statistical uncertainty",
     )
-    axis.set_xlim(0, 300)
+    axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
     axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
     axis.set_ylabel(CROSS_SECTION_Y_LABEL)
     axis.legend(fontsize=LEGEND_FONT_SIZE)
@@ -397,10 +384,11 @@ def plot_general_histogram(histogram, output_path):
 
 def plot_scale_variations(
     results,
-    output_path,
+    spectrum_output_path,
+    ratio_output_path,
     ratio_half_range=SCALE_RATIO_Y_HALF_RANGE,
 ):
-    """Plot the normalized seven-point spectrum and its ratio envelope."""
+    """Plot the seven-point spectrum and ratio envelope separately."""
 
     central = results["central"]
     lower = results["lower"]
@@ -423,13 +411,7 @@ def plot_scale_variations(
         where=central_values != 0,
     )
 
-    fig, (spectrum_axis, ratio_axis) = plt.subplots(
-        2,
-        1,
-        sharex=True,
-        constrained_layout=True,
-        gridspec_kw={"height_ratios": [3, 1]},
-    )
+    spectrum_figure, spectrum_axis = plt.subplots(constrained_layout=True)
     spectrum_axis.fill_between(
         edges,
         step_values(lower_values),
@@ -455,9 +437,14 @@ def plot_scale_variations(
         capsize=3,
         label="Statistical uncertainty",
     )
+    spectrum_axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
+    spectrum_axis.set_xlabel(r"$m_{e\mu}$ [GeV]")
     spectrum_axis.set_ylabel(CROSS_SECTION_Y_LABEL)
     spectrum_axis.legend(fontsize=LEGEND_FONT_SIZE)
+    spectrum_figure.savefig(spectrum_output_path)
+    plt.close(spectrum_figure)
 
+    ratio_figure, ratio_axis = plt.subplots(constrained_layout=True)
     ratio_axis.axhline(1.0, color="black", linewidth=1)
     ratio_axis.fill_between(
         edges,
@@ -473,9 +460,9 @@ def plot_scale_variations(
     ratio_axis.set_ylabel("Scale / central")
     ratio_axis.set_ylim(*symmetric_ratio_limits(ratio_half_range))
     ratio_axis.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="upper"))
-    ratio_axis.set_xlim(0, 300)
-    fig.savefig(output_path)
-    plt.close(fig)
+    ratio_axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
+    ratio_figure.savefig(ratio_output_path)
+    plt.close(ratio_figure)
 
 
 def plot_born_bare_comparison(born_histogram, bare_histogram, output_path):
@@ -508,7 +495,7 @@ def plot_born_bare_comparison(born_histogram, bare_histogram, output_path):
     ratio_axis.set_ylabel("Bare / Born")
     ratio_axis.set_ylim(0.5, 1.5)
     ratio_axis.yaxis.set_major_locator(MaxNLocator(nbins=4, prune="upper"))
-    spectrum_axis.set_xlim(20, 306)
+    spectrum_axis.set_xlim(20, at.DILEPTON_MASS_PLOT_MAX)
     fig.savefig(output_path)
     plt.close(fig)
 
@@ -597,6 +584,10 @@ def main():
     plot_scale_variations(
         results,
         os.path.join(figure_folder, "DiLeptonMassScaleVariations.png"),
+        os.path.join(
+            figure_folder,
+            "DiLeptonMassScaleVariations_Ratio.png",
+        ),
     )
     plot_born_bare_comparison(
         general["born_inclusive"],
@@ -627,4 +618,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

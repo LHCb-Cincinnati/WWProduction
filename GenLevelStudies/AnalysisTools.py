@@ -8,6 +8,7 @@ Provides a series of functions and classes to use in my physics analysis.
 import argparse
 import pdb
 import os
+import pickle
 import warnings
 import logging
 # 3rd Party Packages
@@ -19,6 +20,7 @@ import boost_histogram as bh
 import awkward as ak
 import mplhep as hep
 import vector
+import uproot
 from hepunits.units import GeV
 
 # General Plotting Settings
@@ -28,6 +30,358 @@ plt.style.use(hep.style.LHCb2)  # or ATLAS/LHCb2
 
 CT09MCS_NLO_BRANCH_ALIASES = ("PDF_variation", "PDFVariation")
 CT09MCS_LO_BRANCH = "NominalWeight"
+DILEPTON_MASS_PLOT_MAX = 300.0
+
+LO_VARIATION_BINS = list(np.linspace(0, 100, 4)) + [150, 200, 2000]
+LO_PDF_FAMILIES = {
+    "PDF4LHC21": {
+        "branch": "PDF4LHC21_mc",
+        "members": 101,
+        "label": "PDF4LHC21 NNLO MC",
+        "method": "ordered",
+        "method_label": "68% CL ordered replica interval",
+        "color": "purple",
+    },
+    "PDF4LHC15": {
+        "branch": "PDF4LHC15_nlo_mc",
+        "members": 101,
+        "label": "PDF4LHC15 NLO MC",
+        "method": "ordered",
+        "method_label": "68% CL ordered replica interval",
+        "color": "#A65300",
+    },
+    "NNPDF31LO": {
+        "branch": "NNPDF31_lo_as_0118",
+        "members": 101,
+        "label": "NNPDF3.1 LO",
+        "method": "replica_stddev",
+        "method_label": "68% CL replica standard deviation",
+        "color": "green",
+    },
+    "MSHT20LO": {
+        "branch": "MSHT20lo_as130",
+        "members": 61,
+        "label": "MSHT20 LO",
+        "method": "asymmetric_hessian",
+        "method_label": "68% CL asymmetric Hessian",
+        "confidence_scale": 1.0,
+        "color": "darkred",
+    },
+}
+LO_CENTRAL_ONLY_PDFS = {
+    "CT18LO": {
+        "branch": "CT18LO",
+        "label": "CT18 LO",
+        "color": "blue",
+    },
+}
+LO_SCALE_BRANCH = "Central_scale_variation"
+LO_SCALE_SOURCES = (
+    ((1.0, 1.0), None),
+    ((0.5, 0.5), "MUR_0_5_MUF_0_5"),
+    ((0.5, 1.0), "MUR_0_5"),
+    ((1.0, 0.5), "MUF_0_5"),
+    ((1.0, 2.0), "MUF_2_0"),
+    ((2.0, 1.0), "MUR_2_0"),
+    ((2.0, 2.0), "MUR_2_0_MUF_2_0"),
+)
+
+
+def make_weight_histogram(axis):
+    """Create an empty one-dimensional weighted histogram.
+
+    Args:
+        axis: Boost-histogram axis.
+
+    Returns:
+        Histogram using weighted storage.
+    """
+
+    return bh.Histogram(axis, storage=bh.storage.Weight())
+
+
+def make_mean_profile(axis):
+    """Create a one-dimensional Boost profile storing an arithmetic mean.
+
+    Args:
+        axis: Boost-histogram axis.
+
+    Returns:
+        Histogram using native ``Mean`` profile storage.
+    """
+
+    return bh.Histogram(axis, storage=bh.storage.Mean())
+
+
+def profile_standard_deviation(profile, flow=False):
+    """Return the population standard deviation stored by a Mean profile.
+
+    Empty and single-entry bins have zero spread. This is deliberately the
+    distribution width, not the standard error on the bin mean.
+
+    Args:
+        profile: Boost histogram using ``bh.storage.Mean``.
+        flow: Include underflow and overflow bins when true.
+
+    Returns:
+        One standard deviation per requested profile bin.
+
+    Raises:
+        TypeError: If the histogram does not use Mean profile storage.
+    """
+
+    if profile.storage_type is not bh.storage.Mean:
+        raise TypeError("Profile must use boost_histogram Mean storage.")
+    view = profile.view(flow=flow)
+    variance = np.zeros_like(view.value, dtype=float)
+    np.divide(
+        view._sum_of_deltas_squared,
+        view.count,
+        out=variance,
+        where=view.count > 1,
+    )
+    return np.sqrt(np.maximum(variance, 0.0))
+
+
+def initialize_pdf_member_accumulators(pdf_members, bin_edges):
+    """Create compact member arrays and one central-weight profile per PDF.
+
+    Args:
+        pdf_members: Ordered PDF member names keyed by family.
+        bin_edges: Dilepton-mass bin edges shared by the accumulators.
+
+    Returns:
+        Dictionary containing member sums, central sum-of-squares, and a
+        native Boost Mean profile for each PDF family.
+    """
+
+    edges = np.asarray(bin_edges, dtype=float)
+    if edges.ndim != 1 or len(edges) < 2 or np.any(np.diff(edges) <= 0):
+        raise ValueError("PDF accumulator bin edges must be increasing.")
+    number_bins_with_flow = len(edges) + 1
+    return {
+        family: {
+            "members": list(members),
+            "sumw": np.zeros((len(members), number_bins_with_flow)),
+            "central_sumw2": np.zeros(number_bins_with_flow),
+            "central_profile": make_mean_profile(bh.axis.Variable(edges)),
+        }
+        for family, members in pdf_members.items()
+    }
+
+
+def profile_to_weight_histogram(profile):
+    """Convert an internal Mean accumulator to a public profile histogram.
+
+    The returned histogram stores the profile mean as its bin value and the
+    population standard deviation squared as its variance. Using Boost Weight
+    storage makes the same object portable through older Uproot releases while
+    preserving the requested visible values and errors in ROOT and pickle.
+
+    Args:
+        profile: Boost histogram using ``bh.storage.Mean``.
+
+    Returns:
+        Weighted Boost histogram with matching one-dimensional bins and flow.
+
+    Raises:
+        TypeError: If ``profile`` does not use Mean storage.
+        ValueError: If the profile is not one-dimensional.
+    """
+
+    if profile.storage_type is not bh.storage.Mean:
+        raise TypeError("Profile must use boost_histogram Mean storage.")
+    if len(profile.axes) != 1:
+        raise ValueError("Only one-dimensional PDF profiles are supported.")
+    output = make_weight_histogram(
+        bh.axis.Variable(profile.axes[0].edges)
+    )
+    output.view(flow=True).value[...] = profile.values(flow=True)
+    output.view(flow=True).variance[...] = np.square(
+        profile_standard_deviation(profile, flow=True)
+    )
+    return output
+
+
+def pdf_member_number(field_name):
+    """Extract the integer from a ``PDFMemberN`` field name.
+
+    Args:
+        field_name: ROOT record-field name.
+
+    Returns:
+        Numeric PDF member index.
+
+    Raises:
+        ValueError: The field does not use the required naming convention.
+    """
+
+    prefix = "PDFMember"
+    if not field_name.startswith(prefix):
+        raise ValueError(f"Unrecognized PDF member field: {field_name}")
+    member_text = field_name[len(prefix):]
+    if not member_text.isdigit():
+        raise ValueError(f"Unrecognized PDF member field: {field_name}")
+    return int(member_text)
+
+
+def accumulate_weighted_bins(values, weights, edges):
+    """Accumulate weighted values into regular and flow bins.
+
+    Args:
+        values: Values to bin.
+        weights: Per-value weights.
+        edges: Regular-bin edges.
+
+    Returns:
+        Weighted sums ordered as underflow, regular bins, and overflow.
+
+    Raises:
+        ValueError: Values and weights have different shapes.
+    """
+
+    values_array = np.asarray(values, dtype=float)
+    weights_array = np.asarray(weights, dtype=float)
+    if values_array.shape != weights_array.shape:
+        raise ValueError("Values and weights must have matching shapes.")
+    bin_indices = np.searchsorted(edges, values_array, side="right")
+    return np.bincount(
+        bin_indices,
+        weights=weights_array,
+        minlength=len(edges) + 1,
+    ).astype(float)
+
+
+def histogram_from_flow_values(axis, values, variances=None):
+    """Create a weighted histogram from arrays containing flow bins.
+
+    Args:
+        axis: Histogram axis.
+        values: Bin values including underflow and overflow.
+        variances: Optional bin variances including flow bins.
+
+    Returns:
+        Populated weighted histogram.
+
+    Raises:
+        ValueError: An input array does not match the histogram shape.
+    """
+
+    histogram = make_weight_histogram(axis)
+    histogram_values = np.asarray(values, dtype=float)
+    if histogram.view(flow=True).value.shape != histogram_values.shape:
+        raise ValueError("Histogram values do not match the requested axis.")
+    histogram.view(flow=True).value[...] = histogram_values
+    if variances is None:
+        histogram.view(flow=True).variance[...] = 0.0
+    else:
+        histogram_variances = np.asarray(variances, dtype=float)
+        if histogram_variances.shape != histogram_values.shape:
+            raise ValueError("Histogram variances do not match the values.")
+        histogram.view(flow=True).variance[...] = histogram_variances
+    return histogram
+
+
+def step_values(values):
+    """Extend bin values for a Matplotlib post-step band.
+
+    Args:
+        values: One value per regular bin.
+
+    Returns:
+        Values with the last bin repeated.
+    """
+
+    values = np.asarray(values, dtype=float)
+    return np.append(values, values[-1])
+
+
+def centered_ratio_limits(
+    *value_arrays,
+    center=1.0,
+    padding_fraction=0.1,
+    minimum_half_range=0.05,
+    height_scale=1.5,
+):
+    """Return y-axis limits symmetric around a ratio reference value.
+
+    Non-finite entries are ignored, allowing callers to mask empty histogram
+    bins with NaN. The limits include the largest supplied deviation plus a
+    fractional margin, while retaining a useful range for values equal to the
+    reference.
+
+    Args:
+        *value_arrays: Arrays containing visible ratio values or error limits.
+        center: Ratio value placed at the exact y-axis midpoint.
+        padding_fraction: Fractional margin applied to the largest deviation.
+        minimum_half_range: Smallest distance on either side of the center.
+        height_scale: Multiplicative expansion of the final half-range. The
+            default gives the ratio plots 50% more vertical space.
+
+    Returns:
+        Lower and upper y-axis limits.
+
+    Raises:
+        ValueError: A padding or range-setting argument is invalid.
+    """
+
+    if padding_fraction < 0:
+        raise ValueError("Ratio-axis padding must be non-negative.")
+    if minimum_half_range <= 0:
+        raise ValueError("Ratio-axis minimum half-range must be positive.")
+    if height_scale <= 0:
+        raise ValueError("Ratio-axis height scale must be positive.")
+    finite_arrays = []
+    for values in value_arrays:
+        array = np.asarray(values, dtype=float).ravel()
+        finite_arrays.append(array[np.isfinite(array)])
+    finite_arrays = [array for array in finite_arrays if array.size]
+    if finite_arrays:
+        maximum_deviation = np.max(
+            np.abs(np.concatenate(finite_arrays) - center)
+        )
+    else:
+        maximum_deviation = 0.0
+    half_range = height_scale * max(
+        minimum_half_range,
+        maximum_deviation * (1.0 + padding_fraction),
+    )
+    return center - half_range, center + half_range
+
+
+def statistical_marker_centers(histogram, nominal_bins=None, last_x=250.0):
+    """Return plotting centers with an optional wide-bin display override.
+
+    Args:
+        histogram: Histogram providing the bin centers.
+        nominal_bins: Optional edges identifying the special wide-bin axis.
+        last_x: Display coordinate for the final nominal bin.
+
+    Returns:
+        Floating-point bin centers.
+    """
+
+    centers = np.asarray(histogram.axes[0].centers, dtype=float).copy()
+    if nominal_bins is not None and np.array_equal(
+        histogram.axes[0].edges,
+        np.asarray(nominal_bins),
+    ):
+        centers[-1] = last_x
+    return centers
+
+
+def integrated_value_and_statistical_uncertainty(histogram):
+    """Integrate values and independent statistical variances, including flow.
+
+    Args:
+        histogram: Weighted histogram to integrate.
+
+    Returns:
+        Integrated value and square root of the summed variance.
+    """
+
+    view = histogram.view(flow=True)
+    return float(np.sum(view.value)), float(np.sqrt(np.sum(view.variance)))
 
 
 def make_particle_vector(particle_record):
@@ -52,6 +406,49 @@ def make_particle_vector(particle_record):
     )
 
 
+def bare_emu_mask(first_lepton, second_lepton):
+    """Select a forward, separated, opposite-sign Bare e-mu pair.
+
+    Both leptons must satisfy ``2.2 < eta < 4.4``. The electron must have
+    ``pT > 30 GeV``, the muon must have ``pT > 25 GeV``, and the pair must
+    have ``deltaR > 0.1``. The arguments may be supplied in either flavor or
+    charge order.
+
+    Args:
+        first_lepton: First Bare lepton vector array.
+        second_lepton: Second Bare lepton vector array.
+
+    Returns:
+        Boolean mask selecting the accepted e-mu pairs.
+    """
+
+    electron = ak.where(
+        abs(first_lepton.pid) == 11,
+        first_lepton,
+        second_lepton,
+    )
+    muon = ak.where(
+        abs(first_lepton.pid) == 13,
+        first_lepton,
+        second_lepton,
+    )
+    emu = (
+        ((abs(first_lepton.pid) == 11) & (abs(second_lepton.pid) == 13))
+        | ((abs(first_lepton.pid) == 13) & (abs(second_lepton.pid) == 11))
+    )
+    return (
+        (first_lepton.eta > 2.2)
+        & (first_lepton.eta < 4.4)
+        & (second_lepton.eta > 2.2)
+        & (second_lepton.eta < 4.4)
+        & emu
+        & (first_lepton.pid * second_lepton.pid < 0)
+        & (electron.pt / GeV > 30)
+        & (muon.pt / GeV > 25)
+        & (abs(first_lepton.deltaR(second_lepton)) > 0.1)
+    )
+
+
 def build_ww_selected_bare_dileptons(tree):
     """Build Bare WW dileptons and the forward e-mu selection mask.
 
@@ -70,32 +467,7 @@ def build_ww_selected_bare_dileptons(tree):
     negative_lepton = make_particle_vector(tree["BareLepton"])
     positive_antilepton = make_particle_vector(tree["BareAntiLepton"])
     dilepton = negative_lepton + positive_antilepton
-
-    muon = ak.where(
-        abs(negative_lepton.pid) == 13,
-        negative_lepton,
-        positive_antilepton,
-    )
-    electron = ak.where(
-        abs(negative_lepton.pid) == 11,
-        negative_lepton,
-        positive_antilepton,
-    )
-    acceptance_mask = (
-        (negative_lepton.eta > 2.2)
-        & (negative_lepton.eta < 4.4)
-        & (positive_antilepton.eta > 2.2)
-        & (positive_antilepton.eta < 4.4)
-    )
-    emu_mask = (
-        ((negative_lepton.pid == 13) & (positive_antilepton.pid == -11))
-        | ((negative_lepton.pid == 11) & (positive_antilepton.pid == -13))
-    )
-    transverse_momentum_mask = (electron.pt / GeV > 30) & (muon.pt / GeV > 25)
-    separation_mask = abs(negative_lepton.deltaR(positive_antilepton)) > 0.1
-    selection_mask = (
-        acceptance_mask & emu_mask & transverse_momentum_mask & separation_mask
-    )
+    selection_mask = bare_emu_mask(negative_lepton, positive_antilepton)
     return dilepton, selection_mask
 
 
@@ -401,7 +773,7 @@ def create_stair(hist, title, yscale='linear', luminosity=False, normalize=False
     axs.text(0.8, 1.02, fig_string, transform=axs.transAxes,
               bbox=dict(facecolor='none', edgecolor='0.7', pad=3.0))
     if luminosity:
-        axs.text(0, 1.01, "$\mathcal{L} = " + f"{luminosity}" + "fb^{-1}$",
+        axs.text(0, 1.01, r"$\mathcal{L} = " + f"{luminosity}" + "fb^{-1}$",
                 transform=axs.transAxes, fontsize=12)
     # Slightly fancy to remove whitespace
     save_str = ''.join(title.split())
@@ -456,7 +828,7 @@ def create_stacked_stair(hist_list, title, label_list, yscale='linear', luminosi
             axs.stairs(hist.view().value, edges=hist.axes[0].edges,
                         label=label_list[index], **kwargs)
     if luminosity:
-        axs.text(0.8, 1.01, "$\mathcal{L} = " + f"{luminosity}" + "fb^{-1}$",
+        axs.text(0.8, 1.01, r"$\mathcal{L} = " + f"{luminosity}" + "fb^{-1}$",
                 transform=axs.transAxes, fontsize=12)
     ymax = max([max(hist.view().value) for hist in hist_list])
     axs.set_yscale(yscale)
@@ -488,7 +860,7 @@ def plot_2dhist(hist, hist_name,
     plt.title(hist_name)
     plt.yscale(yscale)
     if luminosity:
-        plt.text(0, 1.01, "$\mathcal{L} = " + f"{luminosity}" + "fb^{-1}$",
+        plt.text(0, 1.01, r"$\mathcal{L} = " + f"{luminosity}" + "fb^{-1}$",
             transform=plt.transAxes, fontsize=24)
     save_str = ''.join((hist_name + "_" + yscale).split())
     plt.savefig(save_str + '.png')
@@ -1825,3 +2197,1004 @@ def check_radiative_decay(event, particle):
                 return(True)
         return(False)
 
+
+def inspect_lo_pdf_schema(file_names, required_particle_branches):
+    """Validate LO particle and PDF member schemas across input ROOT files.
+
+    Args:
+        file_names: Input ROOT paths.
+        required_particle_branches: Required Born/Bare top-level branches.
+
+    Returns:
+        Numerically ordered member names keyed by PDF family.
+
+    Raises:
+        KeyError: A required tree or branch is missing.
+        ValueError: Input files disagree on their member schemas.
+    """
+
+    required_particles = set(required_particle_branches)
+    expected_members = None
+    for file_name in file_names:
+        with uproot.open(file_name) as root_file:
+            if "Tree" not in root_file:
+                raise KeyError(f"ROOT file has no 'Tree': {file_name}")
+            tree = root_file["Tree"]
+            branches = set(tree.keys(recursive=False))
+            missing_particles = required_particles - branches
+            if missing_particles:
+                raise KeyError(
+                    f"Missing particle branches in {file_name}: "
+                    f"{sorted(missing_particles)}"
+                )
+            if CT09MCS_LO_BRANCH not in branches:
+                raise KeyError(
+                    f"Missing LO reference branch '{CT09MCS_LO_BRANCH}' "
+                    f"in {file_name}."
+                )
+            file_members = {}
+            for family, settings in LO_PDF_FAMILIES.items():
+                branch = settings["branch"]
+                if branch not in branches:
+                    raise KeyError(f"Missing PDF branch '{branch}' in {file_name}")
+                fields = tree.arrays([branch], entry_stop=1)[branch].fields
+                members = sorted(fields, key=pdf_member_number)
+                expected_names = [
+                    f"PDFMember{index}"
+                    for index in range(settings["members"])
+                ]
+                if members != expected_names:
+                    raise ValueError(
+                        f"PDF branch '{branch}' in {file_name} must contain "
+                        f"exactly PDFMember0--PDFMember"
+                        f"{settings['members'] - 1}; found {len(members)} "
+                        "members."
+                    )
+                file_members[family] = members
+            for family, settings in LO_CENTRAL_ONLY_PDFS.items():
+                branch = settings["branch"]
+                if branch not in branches:
+                    raise KeyError(f"Missing PDF branch '{branch}' in {file_name}")
+                fields = tree.arrays([branch], entry_stop=1)[branch].fields
+                if fields:
+                    raise ValueError(
+                        f"Central-only PDF branch '{branch}' in {file_name} "
+                        f"must be scalar; found fields {fields}."
+                    )
+                file_members[family] = [None]
+            if expected_members is None:
+                expected_members = file_members
+            elif file_members != expected_members:
+                raise ValueError(
+                    f"PDF member fields in {file_name} do not match the first "
+                    "input file."
+                )
+    return expected_members
+
+
+def inspect_lo_scale_schema(file_names, required_particle_branches):
+    """Validate the LO seven-point scale and central-PDF schema.
+
+    Args:
+        file_names: Input ROOT paths.
+        required_particle_branches: Required Born/Bare top-level branches.
+
+    Returns:
+        Ordered scale source definitions and central row index.
+
+    Raises:
+        KeyError: A required branch is absent.
+        ValueError: Scale schemas differ across input files.
+    """
+
+    required_particles = set(required_particle_branches)
+    required_scale_fields = {
+        field for _, field in LO_SCALE_SOURCES if field is not None
+    }
+    expected_fields = None
+    for file_name in file_names:
+        with uproot.open(file_name) as root_file:
+            if "Tree" not in root_file:
+                raise KeyError(f"ROOT file has no 'Tree': {file_name}")
+            tree = root_file["Tree"]
+            branches = set(tree.keys(recursive=False))
+            missing_particles = required_particles - branches
+            if missing_particles:
+                raise KeyError(
+                    f"Missing particle branches in {file_name}: "
+                    f"{sorted(missing_particles)}"
+                )
+            for branch in (
+                CT09MCS_LO_BRANCH,
+                LO_SCALE_BRANCH,
+                LO_PDF_FAMILIES["PDF4LHC21"]["branch"],
+            ):
+                if branch not in branches:
+                    raise KeyError(f"Missing branch '{branch}' in {file_name}")
+            scale_fields = set(
+                tree.arrays([LO_SCALE_BRANCH], entry_stop=1)[
+                    LO_SCALE_BRANCH
+                ].fields
+            )
+            missing_scale_fields = required_scale_fields - scale_fields
+            if missing_scale_fields:
+                raise KeyError(
+                    f"Missing seven-point scale fields in {file_name}: "
+                    f"{sorted(missing_scale_fields)}"
+                )
+            pdf_fields = tree.arrays(
+                [LO_PDF_FAMILIES["PDF4LHC21"]["branch"]],
+                entry_stop=1,
+            )[LO_PDF_FAMILIES["PDF4LHC21"]["branch"]].fields
+            if "PDFMember0" not in pdf_fields:
+                raise ValueError("PDF4LHC21_mc has no PDFMember0 central value.")
+            selected_fields = tuple(
+                field for _, field in LO_SCALE_SOURCES if field is not None
+            )
+            if expected_fields is None:
+                expected_fields = selected_fields
+            elif selected_fields != expected_fields:
+                raise ValueError(
+                    f"Scale fields in {file_name} do not match the first input."
+                )
+    return LO_SCALE_SOURCES, 0
+
+
+def initialize_lo_general_histograms():
+    """Create common LO general and Born/Bare comparison histograms.
+
+    Returns:
+        Dictionary of empty weighted histograms.
+    """
+
+    return {
+        "rough": make_weight_histogram(bh.axis.Regular(8, 0, 200)),
+        "fine": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+        "nominal": make_weight_histogram(bh.axis.Variable(LO_VARIATION_BINS)),
+        "born_selected": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+        "bare_selected": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+    }
+
+
+def initialize_lo_pdf_histograms(pdf_members):
+    """Create compact LO PDF accumulators and reference histograms.
+
+    Args:
+        pdf_members: Ordered member names by family.
+
+    Returns:
+        General histograms, member accumulators, and NominalWeight histogram.
+    """
+
+    general = initialize_lo_general_histograms()
+    accumulators = initialize_pdf_member_accumulators(
+        pdf_members,
+        LO_VARIATION_BINS,
+    )
+    nominal_weight = make_weight_histogram(
+        bh.axis.Variable(LO_VARIATION_BINS)
+    )
+    return general, accumulators, nominal_weight
+
+
+def calculate_lo_pdf_results(accumulators, general_histogram, nominal_weight):
+    """Normalize LO PDF members and calculate family confidence bands.
+
+    Args:
+        accumulators: Filled compact PDF accumulators.
+        general_histogram: Constant-weight selected spectrum.
+        nominal_weight: Raw NominalWeight spectrum.
+
+    Returns:
+        Family results, normalized CT09MCS spectrum, and PDF4LHC21 interval.
+    """
+
+    general_view = general_histogram.view(flow=True)
+    nominal_view = nominal_weight.view(flow=True)
+    normalization = calc_pdf_histogram_normalization_factor(
+        nominal_weight,
+        general_histogram,
+    )
+    results = {}
+    pdf4lhc21_interval = None
+    axis = bh.axis.Variable(LO_VARIATION_BINS)
+    for family, settings in LO_PDF_FAMILIES.items():
+        accumulator = accumulators[family]
+        member_values = accumulator["sumw"]
+        method = settings["method"]
+        if method == "ordered":
+            raw_band = calc_pdf_mc_envelope_values(member_values)
+        elif method == "replica_stddev":
+            raw_band = calc_pdf_mc_stddev_values(member_values)
+        elif method == "asymmetric_hessian":
+            raw_band = calc_pdf_asymmetric_hessian_values(
+                member_values,
+                confidence_scale=settings["confidence_scale"],
+            )
+        else:
+            raise ValueError(f"Unsupported PDF uncertainty method for {family}.")
+        normalized_band = normalize_pdf_band_values(
+            raw_band[0],
+            raw_band[1],
+            raw_band[2],
+            normalization,
+        )
+        band = tuple(
+            histogram_from_flow_values(axis, values)
+            for values in normalized_band
+        )
+        statistical_values, statistical_variances = (
+            calc_uncorrelated_pdf_normalization(
+                member_values[0],
+                accumulator["central_sumw2"],
+                nominal_view.value,
+                nominal_view.variance,
+                general_view.value,
+                general_view.variance,
+            )
+        )
+        results[family] = {
+            "band": band,
+            "ratio": calc_pdf_ratio_hists(*band),
+            "central_member_raw": histogram_from_flow_values(
+                axis,
+                member_values[0],
+                accumulator["central_sumw2"],
+            ),
+            "central_member_profile": profile_to_weight_histogram(
+                accumulator["central_profile"]
+            ),
+            "statistical": histogram_from_flow_values(
+                axis,
+                statistical_values,
+                statistical_variances,
+            ),
+        }
+        if family == "PDF4LHC21":
+            reweight_values, reweight_variances = calc_uncorrelated_ratio_values(
+                member_values[0],
+                accumulator["central_sumw2"],
+                nominal_view.value,
+                nominal_view.variance,
+            )
+            results[family]["ct09_reweight"] = histogram_from_flow_values(
+                axis,
+                reweight_values,
+                reweight_variances,
+            )
+            pdf4lhc21_interval = calc_pdf_mc_cross_section_interval_values(
+                member_values * normalization
+            )
+    for family, settings in LO_CENTRAL_ONLY_PDFS.items():
+        accumulator = accumulators[family]
+        if accumulator["members"] != [None]:
+            raise ValueError(f"{family} must contain one scalar central value.")
+        central_values = accumulator["sumw"][0] * normalization
+        results[family] = {
+            "central": histogram_from_flow_values(axis, central_values),
+            "central_member_raw": histogram_from_flow_values(
+                axis,
+                accumulator["sumw"][0],
+                accumulator["central_sumw2"],
+            ),
+            "central_member_profile": profile_to_weight_histogram(
+                accumulator["central_profile"]
+            ),
+        }
+    return results, general_histogram.copy(), pdf4lhc21_interval
+
+
+def initialize_lo_scale_histograms():
+    """Create common LO general, scale, PDF, and reference histograms.
+
+    Returns:
+        General histograms, scale histograms, PDF4LHC21, and NominalWeight.
+    """
+
+    general = initialize_lo_general_histograms()
+    scale_histograms = {
+        point: make_weight_histogram(bh.axis.Variable(LO_VARIATION_BINS))
+        for point, _ in LO_SCALE_SOURCES
+    }
+    pdf4lhc21 = make_weight_histogram(bh.axis.Variable(LO_VARIATION_BINS))
+    nominal_weight = make_weight_histogram(bh.axis.Variable(LO_VARIATION_BINS))
+    return general, scale_histograms, pdf4lhc21, nominal_weight
+
+
+def calculate_lo_scale_results(
+    general_histogram,
+    scale_histograms,
+    pdf4lhc21_histogram,
+    nominal_weight_histogram,
+):
+    """Normalize LO scale points and calculate binwise/coherent envelopes.
+
+    Args:
+        general_histogram: Constant-weight selected spectrum.
+        scale_histograms: Raw seven-point histograms.
+        pdf4lhc21_histogram: Raw central PDF4LHC21 histogram.
+        nominal_weight_histogram: Raw NominalWeight reference histogram.
+
+    Returns:
+        Result histograms and coherent inclusive scale interval.
+    """
+
+    ordered_histograms = [
+        scale_histograms[point] for point, _ in LO_SCALE_SOURCES
+    ]
+    validate_matching_histogram_axes(
+        general_histogram,
+        pdf4lhc21_histogram,
+        nominal_weight_histogram,
+        *ordered_histograms,
+    )
+    general_view = general_histogram.view(flow=True)
+    pdf_view = pdf4lhc21_histogram.view(flow=True)
+    nominal_view = nominal_weight_histogram.view(flow=True)
+    pdf_factor = calc_pdf_normalization_factor(
+        nominal_view.value,
+        general_view.value,
+    )
+    central_values = pdf_view.value * pdf_factor
+    statistical_values, statistical_variances = (
+        calc_uncorrelated_pdf_normalization(
+            pdf_view.value,
+            pdf_view.variance,
+            nominal_view.value,
+            nominal_view.variance,
+            general_view.value,
+            general_view.variance,
+        )
+    )
+    scale_values = np.stack(
+        [histogram.view(flow=True).value for histogram in ordered_histograms]
+    )
+    normalized_members = calc_ratio_normalized_variations(
+        scale_values,
+        scale_values[0],
+        central_values,
+    )
+    lower_values, upper_values = calc_variation_envelope_values(
+        normalized_members
+    )
+    coherent_interval = calc_coherent_variation_interval_values(
+        normalized_members,
+        0,
+    )
+    axis = general_histogram.axes[0]
+    results = {
+        "central": histogram_from_flow_values(axis, central_values),
+        "lower": histogram_from_flow_values(axis, lower_values),
+        "upper": histogram_from_flow_values(axis, upper_values),
+        "statistical": histogram_from_flow_values(
+            axis,
+            statistical_values,
+            statistical_variances,
+        ),
+        "normalized_members": normalized_members,
+    }
+    return results, coherent_interval
+
+
+def plot_lo_general_histogram(histogram, output_path):
+    """Plot one selected Bare dilepton-mass histogram.
+
+    Args:
+        histogram: Histogram to draw.
+        output_path: Destination image path.
+    """
+
+    fig, axis = plt.subplots()
+    values = histogram.view().value
+    axis.stairs(values, histogram.axes[0].edges, color="black")
+    axis.errorbar(
+        histogram.axes[0].centers,
+        values,
+        yerr=np.sqrt(histogram.view().variance),
+        color="black",
+        linestyle="",
+        marker=".",
+    )
+    axis.set_xlim(histogram.axes[0].edges[0], DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel(r"$\sigma$ [fb]")
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_lo_born_bare_comparison(born_histogram, bare_histogram, output_path):
+    """Plot Bare-selected Born and Bare dilepton masses.
+
+    Args:
+        born_histogram: Born masses filled with the Bare-derived mask.
+        bare_histogram: Bare masses filled with the same mask.
+        output_path: Destination image path.
+    """
+
+    fig, axis = plt.subplots()
+    axis.stairs(
+        born_histogram.view().value,
+        born_histogram.axes[0].edges,
+        label="Born leptons (Bare-selected)",
+        color="black",
+    )
+    axis.stairs(
+        bare_histogram.view().value,
+        bare_histogram.axes[0].edges,
+        label="Bare leptons (Bare-selected)",
+        color="teal",
+    )
+    axis.set_xlim(
+        born_histogram.axes[0].edges[0],
+        DILEPTON_MASS_PLOT_MAX,
+    )
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel(r"$\sigma$ [fb]")
+    axis.legend()
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_lo_pdf_central_comparison(results, ct09_histogram, output_path):
+    """Plot normalized central spectra for all requested LO PDF families.
+
+    Args:
+        results: Calculated family-level PDF results.
+        ct09_histogram: Normalized CT09MCS reference spectrum.
+        output_path: Destination image path.
+    """
+
+    fig, axis = plt.subplots()
+    pdf4lhc21 = results["PDF4LHC21"]["band"]
+    pdf4lhc21_settings = LO_PDF_FAMILIES["PDF4LHC21"]
+    axis.fill_between(
+        pdf4lhc21[0].axes[0].edges,
+        step_values(pdf4lhc21[1].view().value),
+        step_values(pdf4lhc21[2].view().value),
+        step="post",
+        color=pdf4lhc21_settings["color"],
+        alpha=0.25,
+        label="PDF4LHC21 68% CL ordered interval",
+    )
+    axis.stairs(
+        ct09_histogram.view().value,
+        ct09_histogram.axes[0].edges,
+        label="CT09MCS",
+        color="black",
+    )
+    for family, settings in LO_PDF_FAMILIES.items():
+        central = results[family]["band"][0]
+        axis.stairs(
+            central.view().value,
+            central.axes[0].edges,
+            label=settings["label"],
+            color=settings["color"],
+        )
+    for family, settings in LO_CENTRAL_ONLY_PDFS.items():
+        central = results[family]["central"]
+        axis.stairs(
+            central.view().value,
+            central.axes[0].edges,
+            label=settings["label"],
+            color=settings["color"],
+        )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel(r"$\sigma$ [fb]")
+    axis.legend(fontsize=14)
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_pdf_central_member(
+    histogram,
+    label,
+    color,
+    output_path,
+    nominal_bins,
+):
+    """Plot one unnormalized PDF central-member weighted spectrum.
+
+    This diagnostic displays the member-0 sum of weights and its direct
+    ``sum(w**2)`` statistical uncertainty before applying the binwise
+    CT09MCS normalization used for the physical PDF predictions.
+
+    Args:
+        histogram: Raw member-0 weighted histogram.
+        label: Human-readable PDF label.
+        color: Matplotlib color for the PDF.
+        output_path: Destination image path.
+        nominal_bins: Dilepton-mass edges used for marker placement.
+    """
+
+    fig, axis = plt.subplots()
+    values = histogram.view().value
+    axis.stairs(
+        values,
+        histogram.axes[0].edges,
+        color=color,
+        label=f"{label} central member",
+    )
+    axis.errorbar(
+        statistical_marker_centers(
+            histogram,
+            nominal_bins=nominal_bins,
+        ),
+        values,
+        yerr=np.sqrt(histogram.view().variance),
+        color="black",
+        linestyle="",
+        marker=".",
+        label=r"Direct $\sqrt{\sum w^2}$ statistical",
+    )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel("Raw central-member weighted yield")
+    axis.legend(fontsize=14)
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_lo_pdf_central_member(family, histogram, output_path):
+    """Plot one LO unnormalized PDF central-member weighted spectrum."""
+
+    settings = LO_PDF_FAMILIES.get(family)
+    if settings is None:
+        settings = LO_CENTRAL_ONLY_PDFS.get(family)
+    if settings is None:
+        raise ValueError(f"Unknown LO PDF family {family}.")
+    plot_pdf_central_member(
+        histogram,
+        settings["label"],
+        settings["color"],
+        output_path,
+        LO_VARIATION_BINS,
+    )
+
+
+def plot_pdf_central_member_profile(
+    profile,
+    label,
+    color,
+    output_path,
+    nominal_bins,
+):
+    """Plot the mean and standard deviation of central PDF weights by mass.
+
+    Args:
+        profile: Boost Weight histogram containing the mean and spread.
+        label: Human-readable PDF label.
+        color: Matplotlib color for the PDF.
+        output_path: Destination image path.
+        nominal_bins: Dilepton-mass edges used for marker placement.
+    """
+
+    values = profile.view().value
+    standard_deviation = np.sqrt(profile.view().variance)
+    fig, axis = plt.subplots()
+    axis.stairs(
+        values,
+        profile.axes[0].edges,
+        color=color,
+        label=f"{label} central-member mean",
+    )
+    axis.errorbar(
+        statistical_marker_centers(
+            profile,
+            nominal_bins=nominal_bins,
+        ),
+        values,
+        yerr=standard_deviation,
+        color="black",
+        linestyle="",
+        marker=".",
+        label="Weight standard deviation",
+    )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel("Average central-member PDF weight")
+    axis.legend(fontsize=14)
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_lo_pdf_central_member_profile(family, profile, output_path):
+    """Plot one LO profile of central-member PDF weights."""
+
+    settings = LO_PDF_FAMILIES.get(family)
+    if settings is None:
+        settings = LO_CENTRAL_ONLY_PDFS.get(family)
+    if settings is None:
+        raise ValueError(f"Unknown LO PDF family {family}.")
+    plot_pdf_central_member_profile(
+        profile,
+        settings["label"],
+        settings["color"],
+        output_path,
+        LO_VARIATION_BINS,
+    )
+
+
+def plot_lo_pdf_family(family, results, output_folder):
+    """Plot one LO PDF family spectrum and central-normalized ratio.
+
+    Args:
+        family: PDF family key.
+        results: Calculated family-level PDF results.
+        output_folder: Destination figure directory.
+    """
+
+    settings = LO_PDF_FAMILIES[family]
+    central, lower, upper = results[family]["band"]
+    statistical = results[family]["statistical"]
+    edges = central.axes[0].edges
+    fig, axis = plt.subplots()
+    axis.stairs(
+        central.view().value,
+        edges,
+        label=settings["label"],
+        color=settings["color"],
+    )
+    axis.fill_between(
+        edges,
+        step_values(lower.view().value),
+        step_values(upper.view().value),
+        step="post",
+        alpha=0.3,
+        color=settings["color"],
+        label=settings["method_label"],
+    )
+    axis.errorbar(
+        statistical_marker_centers(
+            statistical,
+            nominal_bins=LO_VARIATION_BINS,
+        ),
+        statistical.view().value,
+        yerr=np.sqrt(statistical.view().variance),
+        color="black",
+        linestyle="",
+        marker=".",
+        label="Statistical",
+    )
+    if family != "PDF4LHC21":
+        reference_settings = LO_PDF_FAMILIES["PDF4LHC21"]
+        reference_central, reference_lower, reference_upper = results[
+            "PDF4LHC21"
+        ]["band"]
+        axis.stairs(
+            reference_central.view().value,
+            reference_central.axes[0].edges,
+            color=reference_settings["color"],
+            linestyle="--",
+            linewidth=2,
+            label="PDF4LHC21 central",
+        )
+        axis.fill_between(
+            reference_central.axes[0].edges,
+            step_values(reference_lower.view().value),
+            step_values(reference_upper.view().value),
+            step="post",
+            alpha=0.15,
+            color=reference_settings["color"],
+            label="PDF4LHC21 68% CL",
+        )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel(r"$\sigma$ [fb]")
+    axis.legend(fontsize=14)
+    fig.savefig(
+        os.path.join(output_folder, f"DiLeptonMassPDFVariations_{family}.png")
+    )
+    plt.close(fig)
+
+    lower_ratio, central_ratio, upper_ratio = results[family]["ratio"]
+    populated_bins = central.view().value != 0
+    lower_values = np.where(
+        populated_bins,
+        lower_ratio.view().value,
+        np.nan,
+    )
+    central_values = np.where(
+        populated_bins,
+        central_ratio.view().value,
+        np.nan,
+    )
+    upper_values = np.where(
+        populated_bins,
+        upper_ratio.view().value,
+        np.nan,
+    )
+    fig, axis = plt.subplots()
+    axis.axhline(1.0, color="black", linewidth=1)
+    axis.stairs(
+        central_values,
+        central_ratio.axes[0].edges,
+        color=settings["color"],
+    )
+    axis.fill_between(
+        central_ratio.axes[0].edges,
+        step_values(lower_values),
+        step_values(upper_values),
+        step="post",
+        alpha=0.3,
+        color=settings["color"],
+    )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_ylim(
+        *centered_ratio_limits(
+            lower_values,
+            central_values,
+            upper_values,
+        )
+    )
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel("PDF / central")
+    fig.savefig(
+        os.path.join(
+            output_folder,
+            f"DiLeptonMassPDFVariations_Ratio_{family}.png",
+        )
+    )
+    plt.close(fig)
+
+
+def plot_lo_pdf_reweight(histogram, output_path):
+    """Plot the PDF4LHC21-over-CT09MCS reweight factor.
+
+    Args:
+        histogram: Reweight-factor histogram.
+        output_path: Destination image path.
+    """
+
+    values = histogram.view().value
+    standard_deviation = np.sqrt(histogram.view().variance)
+    populated_bins = (values != 0) | (standard_deviation != 0)
+    visible_values = np.where(populated_bins, values, np.nan)
+    visible_lower = np.where(
+        populated_bins,
+        values - standard_deviation,
+        np.nan,
+    )
+    visible_upper = np.where(
+        populated_bins,
+        values + standard_deviation,
+        np.nan,
+    )
+    fig, axis = plt.subplots()
+    axis.stairs(
+        visible_values,
+        histogram.axes[0].edges,
+        color="purple",
+        label="PDF4LHC21 / CT09MCS",
+    )
+    axis.errorbar(
+        statistical_marker_centers(
+            histogram,
+            nominal_bins=LO_VARIATION_BINS,
+        ),
+        visible_values,
+        yerr=standard_deviation,
+        color="black",
+        linestyle="",
+        marker=".",
+    )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_ylim(
+        *centered_ratio_limits(
+            visible_lower,
+            visible_values,
+            visible_upper,
+        )
+    )
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel("PDF reweight factor")
+    axis.legend()
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_lo_scale_variations(
+    results,
+    spectrum_output_path,
+    ratio_output_path,
+):
+    """Plot the normalized LO scale spectrum and ratio separately.
+
+    Args:
+        results: Calculated scale result histograms.
+        spectrum_output_path: Destination path for the cross-section plot.
+        ratio_output_path: Destination path for the scale-ratio plot.
+    """
+
+    central = results["central"]
+    lower = results["lower"]
+    upper = results["upper"]
+    statistical = results["statistical"]
+    edges = central.axes[0].edges
+    spectrum_figure, spectrum_axis = plt.subplots()
+    spectrum_axis.stairs(
+        central.view().value,
+        edges,
+        color="black",
+        label="PDF4LHC21-scaled central",
+    )
+    spectrum_axis.fill_between(
+        edges,
+        step_values(lower.view().value),
+        step_values(upper.view().value),
+        step="post",
+        alpha=0.3,
+        color="tab:blue",
+        label="Seven-point scale envelope",
+    )
+    spectrum_axis.errorbar(
+        statistical_marker_centers(
+            statistical,
+            nominal_bins=LO_VARIATION_BINS,
+        ),
+        statistical.view().value,
+        yerr=np.sqrt(statistical.view().variance),
+        color="black",
+        linestyle="",
+        marker=".",
+    )
+    spectrum_axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    spectrum_axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    spectrum_axis.set_ylabel(r"$\sigma$ [fb]")
+    spectrum_axis.legend(fontsize=14)
+    spectrum_figure.savefig(spectrum_output_path)
+    plt.close(spectrum_figure)
+
+    central_values = central.view().value
+    lower_ratio = np.ones_like(central_values)
+    upper_ratio = np.ones_like(central_values)
+    np.divide(
+        lower.view().value,
+        central_values,
+        out=lower_ratio,
+        where=central_values != 0,
+    )
+    np.divide(
+        upper.view().value,
+        central_values,
+        out=upper_ratio,
+        where=central_values != 0,
+    )
+    ratio_figure, ratio_axis = plt.subplots()
+    ratio_axis.axhline(1.0, color="black", linewidth=1)
+    ratio_axis.fill_between(
+        edges,
+        step_values(lower_ratio),
+        step_values(upper_ratio),
+        step="post",
+        alpha=0.3,
+        color="tab:blue",
+    )
+    ratio_axis.set_ylim(0.8, 1.2)
+    ratio_axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    ratio_axis.set_ylabel("Scale / central")
+    ratio_axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    ratio_figure.savefig(ratio_output_path)
+    plt.close(ratio_figure)
+
+
+def build_lo_pdf_output_histograms(
+    general,
+    results,
+    nominal_weight_raw,
+    ct09_central,
+):
+    """Build the WW-compatible public output mapping for an LO PDF run.
+
+    Args:
+        general: General selected-candidate histograms.
+        results: Calculated PDF-family confidence bands.
+        nominal_weight_raw: Raw ``NominalWeight`` spectrum.
+        ct09_central: CT09MCS spectrum after binwise normalization.
+
+    Returns:
+        Public histogram names mapped to histograms.
+    """
+
+    output = {
+        "DiLeptonMassRough": general["rough"],
+        "DileptonMassFine": general["fine"],
+        "DileptonKFactorFine": general["nominal"],
+        "OS__NormalID_DiLeptonMassSystematics_": general["nominal"],
+        "DiLeptonMassGeneralNominal": general["nominal"],
+        "DiLeptonMass_BornSelected": general["born_selected"],
+        "DiLeptonMass_BareSelected": general["bare_selected"],
+        "DiLeptonMass_CT09MCS_RawWeight": nominal_weight_raw,
+        "DiLeptonMass_CT09MCS_Central": ct09_central,
+        "PDFReweight_PDF4LHC21OverCT09MCS": (
+            results["PDF4LHC21"]["ct09_reweight"]
+        ),
+    }
+    for family in LO_PDF_FAMILIES:
+        central, lower, upper = results[family]["band"]
+        lower_ratio, central_ratio, upper_ratio = results[family]["ratio"]
+        output.update(
+            {
+                f"DiLeptonMass_{family}_Central": central,
+                f"DiLeptonMass_{family}_Lower68CL": lower,
+                f"DiLeptonMass_{family}_Upper68CL": upper,
+                f"DiLeptonMass_{family}_Statistical": (
+                    results[family]["statistical"]
+                ),
+                f"DiLeptonMass_{family}_CentralMemberRawWeight": (
+                    results[family]["central_member_raw"]
+                ),
+                f"DiLeptonMass_{family}_CentralMemberWeightProfile": (
+                    results[family]["central_member_profile"]
+                ),
+                f"PDFRatio_{family}_Central": central_ratio,
+                f"PDFRatio_{family}_Lower68CL": lower_ratio,
+                f"PDFRatio_{family}_Upper68CL": upper_ratio,
+            }
+        )
+    for family in LO_CENTRAL_ONLY_PDFS:
+        output[f"DiLeptonMass_{family}_Central"] = results[family]["central"]
+        output[f"DiLeptonMass_{family}_CentralMemberRawWeight"] = results[
+            family
+        ]["central_member_raw"]
+        output[f"DiLeptonMass_{family}_CentralMemberWeightProfile"] = results[
+            family
+        ]["central_member_profile"]
+    return output
+
+
+def build_lo_scale_output_histograms(general, results):
+    """Build the WW-compatible public output mapping for an LO scale run.
+
+    Args:
+        general: General selected-candidate histograms.
+        results: Calculated central prediction and scale envelope.
+
+    Returns:
+        Public histogram names mapped to histograms.
+    """
+
+    return {
+        "DiLeptonMassGeneralRough": general["rough"],
+        "DiLeptonMassGeneralFine": general["fine"],
+        "DiLeptonMassGeneralNominal": general["nominal"],
+        "DileptonKFactorFine": general["nominal"],
+        "DiLeptonMass_BornSelected": general["born_selected"],
+        "DiLeptonMass_BareSelected": general["bare_selected"],
+        "DiLeptonMassScaleCentral": results["central"],
+        "DiLeptonMassScaleLower": results["lower"],
+        "DiLeptonMassScaleUpper": results["upper"],
+        "DiLeptonMassScaleStatistical": results["statistical"],
+    }
+
+
+def save_histogram_outputs(output_name, histograms):
+    """Write a public histogram mapping to ROOT and pickle files.
+
+    Args:
+        output_name: Base name for both output files.
+        histograms: Public histogram mapping.
+
+    Returns:
+        ROOT and pickle output paths.
+    """
+
+    folder = os.path.join(find_WW_path(), "GenLevelStudies", "Histograms")
+    os.makedirs(folder, exist_ok=True)
+    root_path = os.path.join(folder, f"{output_name}.root")
+    pickle_path = os.path.join(folder, f"{output_name}.pkl")
+    with uproot.recreate(root_path) as root_file:
+        for name, histogram in histograms.items():
+            root_file[name] = histogram
+    with open(pickle_path, "wb") as output_file:
+        pickle.dump(
+            {name: [histogram] for name, histogram in histograms.items()},
+            output_file,
+        )
+    return root_path, pickle_path
+
+
+def save_lo_outputs(output_name, histograms):
+    """Provide the established LO name for shared histogram serialization."""
+
+    return save_histogram_outputs(output_name, histograms)
