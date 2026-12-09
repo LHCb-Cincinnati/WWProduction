@@ -1,7 +1,10 @@
-'''  Provides a series of functions and classes to use in my physics analysis.
+"""Shared histogram, uncertainty, selection, and plotting analysis tools.
 
-Provides a series of functions and classes to use in my physics analysis.
-'''
+Example:
+    import AnalysisTools as at
+
+    ratio = at.divide_bh_histograms(nlo_histogram, lo_histogram)
+"""
 
 # Imports
 # Standard Library Packages
@@ -9,6 +12,7 @@ import argparse
 import pdb
 import os
 import pickle
+import re
 import warnings
 import logging
 # 3rd Party Packages
@@ -32,7 +36,77 @@ CT09MCS_NLO_BRANCH_ALIASES = ("PDF_variation", "PDFVariation")
 CT09MCS_LO_BRANCH = "NominalWeight"
 DILEPTON_MASS_PLOT_MAX = 300.0
 
-LO_VARIATION_BINS = list(np.linspace(0, 100, 4)) + [150, 200, 2000]
+VARIATION_BINS = list(np.linspace(0, 100, 4)) + [150, 200, 2000]
+NLO_PDF_FAMILIES = {
+    "PDF4LHC21": {
+        "branch": "PDF_variation_PDF4LHC21_mc",
+        "label": "PDF4LHC21 NNLO MC",
+        "method": "ordered",
+        "method_label": "68% CL ordered replica interval",
+        "color": "purple",
+    },
+    "PDF4LHC15": {
+        "branch": "PDF_variation_PDF4LHC15_nlo_mc",
+        "label": "PDF4LHC15 NLO MC",
+        "method": "ordered",
+        "method_label": "68% CL ordered replica interval",
+        "color": "#A65300",
+    },
+    "NNPDF31NLO": {
+        "branch": "PDF_variation_NNPDF31_nlo_as_0118",
+        "label": "NNPDF3.1 NLO",
+        "method": "replica_stddev",
+        "method_label": "68% CL replica standard deviation",
+        "color": "green",
+    },
+    "MSHT20NLO": {
+        "branch": "PDF_variation_MSHT20nlo_as118",
+        "label": "MSHT20 NLO",
+        "method": "asymmetric_hessian",
+        "method_label": "68% CL asymmetric Hessian",
+        "confidence_scale": 1.0,
+        "color": "darkred",
+    },
+    "CT18NLO": {
+        "branch": "PDF_variation_CT18NLO",
+        "label": "CT18 NLO",
+        "method": "asymmetric_hessian",
+        "method_label": "68% CL asymmetric Hessian",
+        "confidence_scale": 1.0 / 1.64485,
+        "color": "blue",
+    },
+}
+NLO_SCALE_BRANCH = "scale_variation_1"
+NLO_SCALE_POINTS = (
+    (1.0, 1.0),
+    (0.5, 0.5),
+    (0.5, 1.0),
+    (1.0, 0.5),
+    (1.0, 2.0),
+    (2.0, 1.0),
+    (2.0, 2.0),
+)
+NLO_PDF4LHC21_BRANCH = NLO_PDF_FAMILIES["PDF4LHC21"]["branch"]
+NLO_PDF4LHC21_CENTRAL_MEMBER = "PDFMember0"
+STANDARD_DILEPTON_BRANCH_MAP = {
+    "born_lepton": "BornLepton",
+    "born_antilepton": "BornAntiLepton",
+    "bare_lepton": "BareLepton",
+    "bare_antilepton": "BareAntiLepton",
+}
+TTBAR_LO_TARGET_DILEPTON_BRANCH_MAP = {
+    "born_lepton": "BornTargetLepton",
+    "born_antilepton": "BornTargetAntiLepton",
+    "bare_lepton": "BareTargetLepton",
+    "bare_antilepton": "BareTargetAntiLepton",
+}
+TTBAR_LO_DILEPTON_BRANCH_SCHEMAS = (
+    TTBAR_LO_TARGET_DILEPTON_BRANCH_MAP,
+    STANDARD_DILEPTON_BRANCH_MAP,
+)
+REQUIRED_DILEPTON_BRANCHES = set(STANDARD_DILEPTON_BRANCH_MAP.values())
+
+LO_VARIATION_BINS = VARIATION_BINS
 LO_PDF_FAMILIES = {
     "PDF4LHC21": {
         "branch": "PDF4LHC21_mc",
@@ -449,26 +523,96 @@ def bare_emu_mask(first_lepton, second_lepton):
     )
 
 
-def build_ww_selected_bare_dileptons(tree):
-    """Build Bare WW dileptons and the forward e-mu selection mask.
-
-    The negative lepton is read from ``BareLepton`` and the positive
-    antilepton from ``BareAntiLepton``. The selection requires both leptons
-    in ``2.2 < eta < 4.4``, electron ``pT > 30 GeV``, muon ``pT > 25 GeV``,
-    opposite-sign e-mu flavor, and ``deltaR > 0.1``.
+def resolve_dilepton_branch_map(
+    branch_names,
+    accepted_schemas=(STANDARD_DILEPTON_BRANCH_MAP,),
+):
+    """Resolve one complete Born/Bare particle-branch naming convention.
 
     Args:
-        tree (ak.Array): One chunk of the WW ROOT tree.
+        branch_names: Available top-level ROOT or Awkward field names.
+        accepted_schemas: Ordered branch mappings to accept. The first
+            complete mapping is preferred when a file contains several.
 
     Returns:
-        tuple[ak.Array, ak.Array]: All Bare dileptons and the selection mask.
+        Copy of the first complete logical-to-physical branch mapping.
+
+    Raises:
+        KeyError: None of the accepted schemas is complete.
     """
 
-    negative_lepton = make_particle_vector(tree["BareLepton"])
-    positive_antilepton = make_particle_vector(tree["BareAntiLepton"])
-    dilepton = negative_lepton + positive_antilepton
-    selection_mask = bare_emu_mask(negative_lepton, positive_antilepton)
-    return dilepton, selection_mask
+    available = set(branch_names)
+    for schema in accepted_schemas:
+        if set(schema.values()).issubset(available):
+            return dict(schema)
+    alternatives = [sorted(schema.values()) for schema in accepted_schemas]
+    raise KeyError(
+        "No complete Born/Bare dilepton branch schema found. Expected one "
+        f"of: {alternatives}. Available branches: {sorted(available)}"
+    )
+
+
+def build_dilepton(tree, level, branch_map=None):
+    """Build a Born- or Bare-level dilepton vector.
+
+    Args:
+        tree: One Awkward ROOT-tree chunk.
+        level: Either ``"Born"`` or ``"Bare"``.
+        branch_map: Optional logical-to-physical particle branch mapping.
+
+    Returns:
+        Dilepton vector array.
+
+    Raises:
+        ValueError: The requested level is unsupported.
+    """
+
+    if level not in {"Born", "Bare"}:
+        raise ValueError(f"Unsupported lepton level: {level}")
+    branches = STANDARD_DILEPTON_BRANCH_MAP if branch_map is None else branch_map
+    prefix = level.lower()
+    lepton = make_particle_vector(tree[branches[f"{prefix}_lepton"]])
+    antilepton = make_particle_vector(
+        tree[branches[f"{prefix}_antilepton"]]
+    )
+    return lepton + antilepton
+
+
+def build_selected_dileptons(tree, branch_map=None):
+    """Build Born and Bare dileptons with one Bare-derived selection.
+
+    Args:
+        tree: One Awkward ROOT-tree chunk.
+        branch_map: Optional logical-to-physical particle branch mapping.
+
+    Returns:
+        Tuple containing Born dileptons, Bare dileptons, and the selection
+        mask derived exclusively from the Bare leptons.
+    """
+
+    branches = STANDARD_DILEPTON_BRANCH_MAP if branch_map is None else branch_map
+    bare_lepton = make_particle_vector(tree[branches["bare_lepton"]])
+    bare_antilepton = make_particle_vector(tree[branches["bare_antilepton"]])
+    selection = bare_emu_mask(bare_lepton, bare_antilepton)
+    return (
+        build_dilepton(tree, "Born", branches),
+        bare_lepton + bare_antilepton,
+        selection,
+    )
+
+
+def build_ww_selected_bare_dileptons(tree):
+    """Build Bare dileptons and selection for backward compatibility.
+
+    Args:
+        tree: One Awkward ROOT-tree chunk.
+
+    Returns:
+        Bare dileptons and their Bare-derived selection mask.
+    """
+
+    _, bare_dilepton, selection = build_selected_dileptons(tree)
+    return bare_dilepton, selection
 
 
 def build_ww_inclusive_dilepton(tree, level):
@@ -485,11 +629,7 @@ def build_ww_inclusive_dilepton(tree, level):
         ValueError: If the requested lepton level is unsupported.
     """
 
-    if level not in {"Born", "Bare"}:
-        raise ValueError(f"Unsupported lepton level: {level}")
-    lepton = make_particle_vector(tree[f"{level}Lepton"])
-    antilepton = make_particle_vector(tree[f"{level}AntiLepton"])
-    return lepton + antilepton
+    return build_dilepton(tree, level)
 
 
 def resolve_ct09mcs_weight_branch(branch_names):
@@ -931,108 +1071,74 @@ def multiply_bh_histograms(num_hist, denom_hist, error_type="uncorrelated"):
     return(div_hist)
 
 def divide_bh_histograms(num_hist, denom_hist, error_type="uncorrelated"):
-    """ Divides two bh histograms with binomial errors.
+    """Divide compatible weighted histograms bin by bin.
 
-    Divides two bh histograms, assuming the same binning scheme, binwise.
-    Independent or binomial errors can be used.
+    Zero-denominator bins are undefined and are stored as NaN in both value
+    and variance, which makes plotting code leave a visible gap. Underflow and
+    overflow bins are calculated as well as regular bins.
 
     Args:
-        num_hist (bh.histogram): Numerator histogram.
-        denom_hist (bh.histogram): Denominator histogram.
-        error_type (str): The type of error propogation to be used.  The
-            current options are: uncorrelated, binomial, and pass-through.
-            Pass-through refers to dividing the existing variance by the
-            denominator histogram value.
+        num_hist: Numerator Boost histogram with weighted storage.
+        denom_hist: Denominator histogram with the same axes.
+        error_type: ``"uncorrelated"``, ``"binomial"``, or
+            ``"pass_through"``.
 
     Returns:
-        div_hist (bh.histogram): num_hist / denom_hist
+        Weighted histogram containing ``num_hist / denom_hist``.
+
+    Raises:
+        ValueError: Histogram axes differ or an error model is unsupported.
     """
-    div_hist = num_hist.copy()
-    original_shape = div_hist.view().shape
-    # div_hist.reset()
-    # div_hist.view().reshape(len(div_hist.view().flatten()))
-    grouped_array = zip(
-        range(len(div_hist.view().flatten().value)),
-        num_hist.view().flatten().value,
-        denom_hist.view().flatten().value,
-        num_hist.view().flatten().variance,
-        denom_hist.view().flatten().variance
+
+    validate_matching_histogram_axes(num_hist, denom_hist)
+    if error_type not in {"uncorrelated", "binomial", "pass_through"}:
+        raise ValueError(f"Error type not found: {error_type}")
+
+    numerator = np.asarray(num_hist.values(flow=True), dtype=float)
+    denominator = np.asarray(denom_hist.values(flow=True), dtype=float)
+    numerator_variance = np.asarray(num_hist.variances(flow=True), dtype=float)
+    denominator_variance = np.asarray(
+        denom_hist.variances(flow=True),
+        dtype=float,
     )
-    for (index, num_value, denom_value, num_var, denom_var) in grouped_array:
-        if denom_value == 0:
-            continue
-            warnings.warn(f"Denominator value of zero in hist: {denom_hist}")
-        div_value = num_value / denom_value
-        # print(div_val_array[index])
-        if error_type == "binomial":
-            div_var = np.square(
-                (1/denom_value)
-                * np.sqrt(
-                    num_value
-                    * (1- (num_value / denom_value))
-                )
-            )
-        elif error_type == "uncorrelated":
-            div_var = np.square(
-                np.abs(num_value / denom_value)
-                * np.sqrt(
-                    (np.sqrt(num_var) / num_value)**2
-                    + (np.sqrt(denom_var) / denom_value)**2
-                )
-            )
-        elif error_type == "pass_through":
-        # Here the denominator is squared so that the error sqrt(var) is set to the
-        # square root of the original variance divided by the denominator value.
-            div_var = num_var / np.square(denom_value)
-        else:
-            raise RuntimeError(f"Error type not found: {error_type}")
-        index_list = get_index(index, original_shape)
-        div_hist[index_list] = [div_value, div_var]
-    div_hist.view().reshape(original_shape)
-    return(div_hist)
+    valid = denominator != 0
+    values = np.full_like(numerator, np.nan, dtype=float)
+    variances = np.full_like(numerator, np.nan, dtype=float)
+    values[valid] = numerator[valid] / denominator[valid]
 
+    if error_type == "uncorrelated":
+        variances[valid] = (
+            numerator_variance[valid] / np.square(denominator[valid])
+            + np.square(numerator[valid])
+            * denominator_variance[valid]
+            / np.power(denominator[valid], 4)
+        )
+    elif error_type == "pass_through":
+        variances[valid] = numerator_variance[valid] / np.square(
+            denominator[valid]
+        )
+    else:
+        binomial_variance = (
+            numerator[valid]
+            * (1.0 - numerator[valid] / denominator[valid])
+            / np.square(denominator[valid])
+        )
+        variances[valid] = np.where(
+            binomial_variance >= 0,
+            binomial_variance,
+            np.nan,
+        )
 
-    # div_hist = bh.Histogram(
-    #     bh.axis.Variable(num_hist.axes[0].edges),
-    #     storage=bh.storage.Weight()
-    # )
-    # for ihist_bin in range(len(num_hist.view())):
-    #     num_value = num_hist[ihist_bin].value
-    #     num_var = num_hist[ihist_bin].variance
-    #     denom_value = denom_hist[ihist_bin].value
-    #     denom_var = denom_hist[ihist_bin].variance
-    #     if denom_value == 0:
-    #         continue
-    #         warnings.warn(f"Denominator value of zero in hist: {denom_hist}")
-    #     bin_value = num_value / denom_value
-    #     if binomial_error:
-    #         bin_error = (
-    #             (1/denom_value)
-    #             * np.sqrt(
-    #                 num_value
-    #                 * (1- (num_value / denom_value))
-    #             )
-    #         )
-    #         other_form = (
-    #             np.abs((((1 - 2 * num_value / denom_value) * num_var) + (num_value**2 * denom_var / denom_value**2)) / denom_value**2)
-    #         )
-    #         print(f"Bin: {ihist_bin}")
-    #         print(f"Numerator Content: {num_hist[ihist_bin].value}")
-    #         print(f"Denominator Content: {denom_hist[ihist_bin].value}")
-    #         print(f"Numerator Variance: {num_hist[ihist_bin].variance}")
-    #         print(f"Denominator Variance: {denom_hist[ihist_bin].variance}")
-    #         print(f"Normal: {bin_error}")
-    #         print(f"New: {other_form}")
-    #     else:
-    #         bin_error = (
-    #             (num_value / denom_value)
-    #             * np.sqrt(
-    #                 (np.sqrt(num_var) / num_value)**2
-    #                 + (np.sqrt(denom_var) / denom_value)**2
-    #             )
-    #         )
-    #     div_hist[ihist_bin] = [bin_value, bin_error]
-    return(div_hist)
+    if np.any(~valid):
+        warnings.warn(
+            "Histogram ratio is undefined in bins with zero denominator; "
+            "those bins are stored as NaN.",
+            RuntimeWarning,
+        )
+    output = num_hist.copy()
+    output.view(flow=True).value[...] = values
+    output.view(flow=True).variance[...] = variances
+    return output
 
 def calc_pdf_mc_envelope(
     hist_dict,
@@ -1644,6 +1750,76 @@ def calc_ratio_normalized_variations(
     return members * normalization[np.newaxis, :]
 
 
+def calc_ratio_normalized_variation_variances(
+    member_values,
+    member_variances,
+    central_values,
+    central_variances,
+    target_values,
+    target_variances,
+    central_index,
+):
+    """Propagate statistical variances for ratio-normalized variations.
+
+    Each member is normalized as ``member / central * target``. The three
+    inputs are treated as statistically independent, matching the existing
+    central-prediction approximation. The central member is handled exactly:
+    its ratio cancels, so its normalized variance is the target variance.
+
+    Args:
+        member_values: Variation values shaped ``(members, bins)``.
+        member_variances: Sum-of-squared-weight variances with the same shape.
+        central_values: Raw central-variation values by bin.
+        central_variances: Raw central-variation variances by bin.
+        target_values: Target central prediction by bin.
+        target_variances: Target central statistical variances by bin.
+        central_index: Row corresponding to the central variation.
+
+    Returns:
+        Propagated normalized-member variances shaped ``(members, bins)``.
+
+    Raises:
+        ValueError: Inputs have incompatible shapes or an invalid central row.
+    """
+
+    members = np.asarray(member_values, dtype=float)
+    member_vars = np.asarray(member_variances, dtype=float)
+    central = np.asarray(central_values, dtype=float)
+    central_vars = np.asarray(central_variances, dtype=float)
+    target = np.asarray(target_values, dtype=float)
+    target_vars = np.asarray(target_variances, dtype=float)
+    if members.ndim != 2 or members.shape[0] == 0:
+        raise ValueError("Scale variations must be a nonempty 2D array.")
+    if member_vars.shape != members.shape:
+        raise ValueError("Scale values and variances must have matching shapes.")
+    one_dimensional = (central, central_vars, target, target_vars)
+    if any(array.ndim != 1 for array in one_dimensional):
+        raise ValueError("Central and target scale inputs must be 1D arrays.")
+    if any(array.shape != central.shape for array in one_dimensional[1:]):
+        raise ValueError("Central and target scale bins must match.")
+    if members.shape[1] != central.shape[0]:
+        raise ValueError("Scale variation and target bins must match.")
+    if central_index < 0 or central_index >= members.shape[0]:
+        raise ValueError("Central scale-member index is out of range.")
+
+    variances = np.zeros_like(member_vars)
+    valid = central != 0
+    variances[:, valid] = (
+        np.square(target[valid] / central[valid])
+        * member_vars[:, valid]
+        + np.square(
+            members[:, valid]
+            * target[valid]
+            / np.square(central[valid])
+        )
+        * central_vars[valid]
+        + np.square(members[:, valid] / central[valid])
+        * target_vars[valid]
+    )
+    variances[central_index, valid] = target_vars[valid]
+    return variances
+
+
 def calc_variation_envelope_values(normalized_member_values):
     """Calculate binwise lower and upper limits across variation members.
 
@@ -1662,6 +1838,44 @@ def calc_variation_envelope_values(normalized_member_values):
     if members.ndim != 2 or members.shape[0] == 0:
         raise ValueError("Scale variations must be a nonempty 2D array.")
     return np.min(members, axis=0), np.max(members, axis=0)
+
+
+def calc_variation_envelope_variances(
+    normalized_member_values,
+    normalized_member_variances,
+):
+    """Select variances from the members defining each envelope edge.
+
+    Args:
+        normalized_member_values: Member predictions shaped ``(members, bins)``.
+        normalized_member_variances: Propagated variances with the same shape.
+
+    Returns:
+        Lower- and upper-envelope variances selected bin by bin.
+
+    Raises:
+        ValueError: Inputs are empty, not two-dimensional, or mismatched.
+    """
+
+    values = np.asarray(normalized_member_values, dtype=float)
+    variances = np.asarray(normalized_member_variances, dtype=float)
+    if values.ndim != 2 or values.shape[0] == 0:
+        raise ValueError("Scale variations must be a nonempty 2D array.")
+    if variances.shape != values.shape:
+        raise ValueError("Scale values and variances must have matching shapes.")
+    lower_indices = np.argmin(values, axis=0)
+    upper_indices = np.argmax(values, axis=0)
+    lower = np.take_along_axis(
+        variances,
+        lower_indices[np.newaxis, :],
+        axis=0,
+    )[0]
+    upper = np.take_along_axis(
+        variances,
+        upper_indices[np.newaxis, :],
+        axis=0,
+    )[0]
+    return lower, upper
 
 
 def calc_coherent_variation_interval_values(
@@ -3198,3 +3412,1005 @@ def save_lo_outputs(output_name, histograms):
     """Provide the established LO name for shared histogram serialization."""
 
     return save_histogram_outputs(output_name, histograms)
+
+
+def initialize_dilepton_histograms():
+    """Create common Bare spectra, selected comparisons, and mass profile.
+
+    Returns:
+        Dictionary of weighted histograms plus a native mean mass profile.
+    """
+
+    return {
+        "rough": make_weight_histogram(bh.axis.Regular(8, 0, 200)),
+        "fine": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+        "nominal": make_weight_histogram(bh.axis.Variable(VARIATION_BINS)),
+        "born_selected": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+        "bare_selected": make_weight_histogram(bh.axis.Regular(50, 20, 306)),
+        "mass_profile": make_mean_profile(bh.axis.Variable(VARIATION_BINS)),
+    }
+
+
+def fill_selected_dilepton_histograms(
+    general,
+    born_mass,
+    bare_mass,
+    cross_section_weight,
+):
+    """Fill common spectra from an already selected dilepton sample.
+
+    Args:
+        general: Mapping returned by :func:`initialize_dilepton_histograms`.
+        born_mass: Selected Born dilepton masses in GeV.
+        bare_mass: Selected Bare dilepton masses in GeV.
+        cross_section_weight: Constant per-candidate normalization.
+    """
+
+    for name in ("rough", "fine", "nominal"):
+        general[name].fill(bare_mass, weight=cross_section_weight)
+    general["born_selected"].fill(
+        born_mass,
+        weight=cross_section_weight,
+    )
+    general["bare_selected"].fill(
+        bare_mass,
+        weight=cross_section_weight,
+    )
+    general["mass_profile"].fill(bare_mass, sample=bare_mass)
+
+
+def inspect_nlo_pdf_schema(
+    file_names,
+    families=NLO_PDF_FAMILIES,
+    required_particle_branches=REQUIRED_DILEPTON_BRANCHES,
+):
+    """Validate modern NLO particle and PDF schemas across ROOT inputs.
+
+    Args:
+        file_names: Input ROOT paths.
+        families: PDF-family configuration keyed by public family name.
+        required_particle_branches: Required Born/Bare branch names.
+
+    Returns:
+        Numerically ordered member names by family and the CT09MCS branch.
+
+    Raises:
+        KeyError: A required tree or branch is missing.
+        ValueError: Input files disagree on schemas or lack member zero.
+    """
+
+    expected_members = None
+    expected_reference = None
+    required_particles = set(required_particle_branches)
+    for file_name in file_names:
+        with uproot.open(file_name) as root_file:
+            if "Tree" not in root_file:
+                raise KeyError(f"ROOT file has no 'Tree': {file_name}")
+            tree = root_file["Tree"]
+            branches = set(tree.keys(recursive=False))
+            missing_particles = required_particles - branches
+            if missing_particles:
+                raise KeyError(
+                    f"Missing particle branches in {file_name}: "
+                    f"{sorted(missing_particles)}"
+                )
+            reference_branch = resolve_ct09mcs_weight_branch(branches)
+            file_members = {}
+            for family, settings in families.items():
+                branch = settings["branch"]
+                if branch not in branches:
+                    raise KeyError(f"Missing PDF branch '{branch}' in {file_name}")
+                fields = tree.arrays([branch], entry_stop=1)[branch].fields
+                members = sorted(fields, key=pdf_member_number)
+                if not members or members[0] != "PDFMember0":
+                    raise ValueError(
+                        f"PDF branch '{branch}' has no PDFMember0 central value."
+                    )
+                file_members[family] = members
+            if expected_members is None:
+                expected_members = file_members
+                expected_reference = reference_branch
+            elif file_members != expected_members:
+                raise ValueError(
+                    f"PDF member fields in {file_name} do not match the first "
+                    "input file."
+                )
+            elif reference_branch != expected_reference:
+                raise ValueError(
+                    f"CT09MCS branch in {file_name} does not match the first "
+                    "input file."
+                )
+    return expected_members, expected_reference
+
+
+def parse_lhe_scale_token(token):
+    """Parse a scientific-notation token used in NLO scale field names.
+
+    Args:
+        token: Token such as ``0_50000E_00``.
+
+    Returns:
+        Floating-point scale multiplier.
+
+    Raises:
+        ValueError: The token is malformed.
+    """
+
+    match = re.match(r"^([+-]?\d+)_(\d+)E_([+-]?\d+)$", token)
+    if match is None:
+        raise ValueError(f"Unrecognized LHE scale token: {token}")
+    integer, fraction, exponent = match.groups()
+    return float(f"{integer}.{fraction}") * np.power(10.0, int(exponent))
+
+
+def parse_nlo_scale_field(field_name):
+    """Extract ``(muR, muF)`` from a modern NLO scale field name.
+
+    Args:
+        field_name: LHE scale-variation record field.
+
+    Returns:
+        Renormalization and factorization multipliers.
+
+    Raises:
+        ValueError: The field name is malformed.
+    """
+
+    match = re.match(r"^dyn_[^_]+_muR_(.+)_muF_(.+)$", field_name)
+    if match is None:
+        raise ValueError(f"Unrecognized scale-variation field: {field_name}")
+    return (
+        float(parse_lhe_scale_token(match.group(1))),
+        float(parse_lhe_scale_token(match.group(2))),
+    )
+
+
+def inspect_nlo_scale_schema(
+    file_names,
+    required_particle_branches=REQUIRED_DILEPTON_BRANCHES,
+):
+    """Resolve the NLO seven-point scale fields across input ROOT files.
+
+    Args:
+        file_names: Input ROOT paths.
+        required_particle_branches: Required Born/Bare branch names.
+
+    Returns:
+        Ordered scale fields, central row index, and CT09MCS branch name.
+
+    Raises:
+        KeyError: A required tree or branch is missing.
+        ValueError: A scale point is missing, duplicated, or inconsistent.
+    """
+
+    expected_fields = None
+    expected_reference = None
+    required_particles = set(required_particle_branches)
+    for file_name in file_names:
+        with uproot.open(file_name) as root_file:
+            if "Tree" not in root_file:
+                raise KeyError(f"ROOT file has no 'Tree': {file_name}")
+            tree = root_file["Tree"]
+            branches = set(tree.keys(recursive=False))
+            missing_particles = required_particles - branches
+            if missing_particles:
+                raise KeyError(
+                    f"Missing particle branches in {file_name}: "
+                    f"{sorted(missing_particles)}"
+                )
+            for branch in (NLO_SCALE_BRANCH, NLO_PDF4LHC21_BRANCH):
+                if branch not in branches:
+                    raise KeyError(f"Missing branch '{branch}' in {file_name}")
+            reference_branch = resolve_ct09mcs_weight_branch(branches)
+            scale_record = tree.arrays(
+                [NLO_SCALE_BRANCH],
+                entry_stop=1,
+            )[NLO_SCALE_BRANCH]
+            point_to_field = {}
+            for field in scale_record.fields:
+                point = parse_nlo_scale_field(field)
+                if point in point_to_field:
+                    raise ValueError(f"Duplicate scale point {point} in {file_name}.")
+                point_to_field[point] = field
+            missing_points = [
+                point for point in NLO_SCALE_POINTS if point not in point_to_field
+            ]
+            if missing_points:
+                raise ValueError(
+                    f"Missing required seven-point scales in {file_name}: "
+                    f"{missing_points}"
+                )
+            fields = [point_to_field[point] for point in NLO_SCALE_POINTS]
+            pdf_fields = tree.arrays(
+                [NLO_PDF4LHC21_BRANCH],
+                entry_stop=1,
+            )[NLO_PDF4LHC21_BRANCH].fields
+            if NLO_PDF4LHC21_CENTRAL_MEMBER not in pdf_fields:
+                raise ValueError(
+                    f"{NLO_PDF4LHC21_BRANCH} has no "
+                    f"{NLO_PDF4LHC21_CENTRAL_MEMBER}."
+                )
+            if expected_fields is None:
+                expected_fields = fields
+                expected_reference = reference_branch
+            elif fields != expected_fields:
+                raise ValueError(
+                    f"Scale fields in {file_name} do not match the first input."
+                )
+            elif reference_branch != expected_reference:
+                raise ValueError(
+                    f"CT09MCS branch in {file_name} does not match the first input."
+                )
+    return expected_fields, 0, expected_reference
+
+
+def initialize_nlo_pdf_histograms(pdf_members):
+    """Create common NLO PDF histograms and compact member accumulators.
+
+    Args:
+        pdf_members: Ordered PDF member names by family.
+
+    Returns:
+        General histograms, member accumulators, and raw CT09MCS histogram.
+    """
+
+    general = initialize_dilepton_histograms()
+    accumulators = initialize_pdf_member_accumulators(
+        pdf_members,
+        VARIATION_BINS,
+    )
+    reference = make_weight_histogram(bh.axis.Variable(VARIATION_BINS))
+    return general, accumulators, reference
+
+
+def calculate_nlo_pdf_results(
+    accumulators,
+    general_histogram,
+    reference_histogram,
+    families=NLO_PDF_FAMILIES,
+):
+    """Normalize NLO PDF members and calculate family uncertainty bands.
+
+    Args:
+        accumulators: Filled compact PDF member accumulators.
+        general_histogram: Constant-weight selected Bare spectrum.
+        reference_histogram: Raw CT09MCS weighted spectrum.
+        families: PDF-family configuration.
+
+    Returns:
+        Family results, normalized CT09MCS histogram, and PDF4LHC21 interval.
+    """
+
+    general_view = general_histogram.view(flow=True)
+    reference_view = reference_histogram.view(flow=True)
+    normalization = calc_pdf_histogram_normalization_factor(
+        reference_histogram,
+        general_histogram,
+    )
+    axis = bh.axis.Variable(VARIATION_BINS)
+    results = {}
+    pdf4lhc21_interval = None
+    for family, settings in families.items():
+        accumulator = accumulators[family]
+        member_values = accumulator["sumw"]
+        method = settings["method"]
+        if method == "ordered":
+            raw_band = calc_pdf_mc_envelope_values(member_values)
+        elif method == "replica_stddev":
+            raw_band = calc_pdf_mc_stddev_values(member_values)
+        elif method == "asymmetric_hessian":
+            raw_band = calc_pdf_asymmetric_hessian_values(
+                member_values,
+                confidence_scale=settings["confidence_scale"],
+            )
+        else:
+            raise ValueError(f"Unsupported PDF uncertainty method for {family}.")
+        normalized_band = normalize_pdf_band_values(
+            raw_band[0],
+            raw_band[1],
+            raw_band[2],
+            normalization,
+        )
+        band = tuple(
+            histogram_from_flow_values(axis, values)
+            for values in normalized_band
+        )
+        statistical_values, statistical_variances = (
+            calc_uncorrelated_pdf_normalization(
+                member_values[0],
+                accumulator["central_sumw2"],
+                reference_view.value,
+                reference_view.variance,
+                general_view.value,
+                general_view.variance,
+            )
+        )
+        results[family] = {
+            "band": band,
+            "ratio": calc_pdf_ratio_hists(*band),
+            "statistical": histogram_from_flow_values(
+                axis,
+                statistical_values,
+                statistical_variances,
+            ),
+            "central_member_raw": histogram_from_flow_values(
+                axis,
+                member_values[0],
+                accumulator["central_sumw2"],
+            ),
+            "central_member_profile": profile_to_weight_histogram(
+                accumulator["central_profile"]
+            ),
+        }
+        if family == "PDF4LHC21":
+            reweight_values, reweight_variances = calc_uncorrelated_ratio_values(
+                member_values[0],
+                accumulator["central_sumw2"],
+                reference_view.value,
+                reference_view.variance,
+            )
+            results[family]["ct09_reweight"] = histogram_from_flow_values(
+                axis,
+                reweight_values,
+                reweight_variances,
+            )
+            pdf4lhc21_interval = calc_pdf_mc_cross_section_interval_values(
+                member_values * normalization
+            )
+    return results, general_histogram.copy(), pdf4lhc21_interval
+
+
+def initialize_nlo_scale_histograms(scale_fields):
+    """Create common NLO scale, PDF4LHC21, and reference histograms.
+
+    Args:
+        scale_fields: Ordered seven-point scale field names.
+
+    Returns:
+        General, scale, PDF4LHC21, and CT09MCS histogram collections.
+    """
+
+    general = initialize_dilepton_histograms()
+    scales = {
+        field: make_weight_histogram(bh.axis.Variable(VARIATION_BINS))
+        for field in scale_fields
+    }
+    pdf4lhc21 = make_weight_histogram(bh.axis.Variable(VARIATION_BINS))
+    reference = make_weight_histogram(bh.axis.Variable(VARIATION_BINS))
+    return general, scales, pdf4lhc21, reference
+
+
+def calculate_nlo_scale_results(
+    general_histogram,
+    scale_histograms,
+    scale_fields,
+    central_index,
+    pdf4lhc21_histogram,
+    reference_histogram,
+):
+    """Normalize NLO scale members and calculate binwise/coherent envelopes.
+
+    Args:
+        general_histogram: Constant-weight selected Bare spectrum.
+        scale_histograms: Raw scale histograms keyed by field.
+        scale_fields: Ordered seven-point scale fields.
+        central_index: Row containing the central scale.
+        pdf4lhc21_histogram: Raw PDF4LHC21 member-zero histogram.
+        reference_histogram: Raw CT09MCS histogram.
+
+    Returns:
+        Result histogram mapping and coherent integrated interval.
+    """
+
+    ordered_scales = [scale_histograms[field] for field in scale_fields]
+    validate_matching_histogram_axes(
+        general_histogram,
+        pdf4lhc21_histogram,
+        reference_histogram,
+        *ordered_scales,
+    )
+    general_view = general_histogram.view(flow=True)
+    pdf_view = pdf4lhc21_histogram.view(flow=True)
+    reference_view = reference_histogram.view(flow=True)
+    pdf_factor = calc_pdf_normalization_factor(
+        reference_view.value,
+        general_view.value,
+    )
+    central_values = pdf_view.value * pdf_factor
+    statistical_values, statistical_variances = (
+        calc_uncorrelated_pdf_normalization(
+            pdf_view.value,
+            pdf_view.variance,
+            reference_view.value,
+            reference_view.variance,
+            general_view.value,
+            general_view.variance,
+        )
+    )
+    scale_values = np.stack(
+        [histogram.view(flow=True).value for histogram in ordered_scales]
+    )
+    scale_variances = np.stack(
+        [histogram.view(flow=True).variance for histogram in ordered_scales]
+    )
+    normalized_members = calc_ratio_normalized_variations(
+        scale_values,
+        scale_values[central_index],
+        central_values,
+    )
+    normalized_member_variances = calc_ratio_normalized_variation_variances(
+        scale_values,
+        scale_variances,
+        scale_values[central_index],
+        scale_variances[central_index],
+        central_values,
+        statistical_variances,
+        central_index,
+    )
+    lower_values, upper_values = calc_variation_envelope_values(
+        normalized_members
+    )
+    lower_variances, upper_variances = calc_variation_envelope_variances(
+        normalized_members,
+        normalized_member_variances,
+    )
+    coherent_interval = calc_coherent_variation_interval_values(
+        normalized_members,
+        central_index,
+    )
+    axis = general_histogram.axes[0]
+    results = {
+        "central": histogram_from_flow_values(axis, central_values),
+        "lower": histogram_from_flow_values(
+            axis,
+            lower_values,
+            lower_variances,
+        ),
+        "upper": histogram_from_flow_values(
+            axis,
+            upper_values,
+            upper_variances,
+        ),
+        "statistical": histogram_from_flow_values(
+            axis,
+            statistical_values,
+            statistical_variances,
+        ),
+        "normalized_members": normalized_members,
+        "normalized_member_variances": normalized_member_variances,
+    }
+    return results, coherent_interval
+
+
+def build_ttbar_lo_output_histograms(general):
+    """Build the public constant-weight ttbar LO histogram mapping.
+
+    Args:
+        general: Filled common dilepton histograms.
+
+    Returns:
+        Public histogram names mapped to Boost histograms.
+    """
+
+    mass_profile = profile_to_weight_histogram(general["mass_profile"])
+    return {
+        "DiLeptonMassGeneralRough": general["rough"],
+        "DiLeptonMassGeneralFine": general["fine"],
+        "DiLeptonMassGeneralNominal": general["nominal"],
+        "DiLeptonMass_BornSelected": general["born_selected"],
+        "DiLeptonMass_BareSelected": general["bare_selected"],
+        "DileptonKFactorFine": general["nominal"],
+        "DileptonKFactorProfile": mass_profile,
+        "DiLeptonMassProfile": mass_profile,
+    }
+
+
+def build_nlo_pdf_output_histograms(
+    general,
+    results,
+    reference_raw,
+    reference_central,
+):
+    """Build modern and exact legacy-compatible NLO PDF output keys.
+
+    Args:
+        general: Filled common dilepton histograms.
+        results: Calculated family-level PDF results.
+        reference_raw: Raw CT09MCS histogram.
+        reference_central: Normalized CT09MCS histogram.
+
+    Returns:
+        Public output histogram mapping without legacy MeanPDF placeholders.
+    """
+
+    mass_profile = profile_to_weight_histogram(general["mass_profile"])
+    output = {
+        "DiLeptonMassGeneralRough": general["rough"],
+        "DiLeptonMassGeneralFine": general["fine"],
+        "DiLeptonMassGeneralNominal": general["nominal"],
+        "DiLeptonMass_BornSelected": general["born_selected"],
+        "DiLeptonMass_BareSelected": general["bare_selected"],
+        "DileptonKFactorFine": general["nominal"],
+        "DileptonKFactorProfile": mass_profile,
+        "DiLeptonMassProfile": mass_profile,
+        "DiLeptonMass_CT09MCS_RawWeight": reference_raw,
+        "DiLeptonMass_CT09MCS_Central": reference_central,
+        "PDFReweight_PDF4LHC21OverCT09MCS": (
+            results["PDF4LHC21"]["ct09_reweight"]
+        ),
+    }
+    for family in NLO_PDF_FAMILIES:
+        central, lower, upper = results[family]["band"]
+        lower_ratio, central_ratio, upper_ratio = results[family]["ratio"]
+        output.update(
+            {
+                f"DiLeptonMass_{family}_Central": central,
+                f"DiLeptonMass_{family}_Lower68CL": lower,
+                f"DiLeptonMass_{family}_Upper68CL": upper,
+                f"DiLeptonMass_{family}_Statistical": (
+                    results[family]["statistical"]
+                ),
+                f"DiLeptonMass_{family}_CentralMemberRawWeight": (
+                    results[family]["central_member_raw"]
+                ),
+                f"DiLeptonMass_{family}_CentralMemberWeightProfile": (
+                    results[family]["central_member_profile"]
+                ),
+                f"PDFRatio_{family}_Central": central_ratio,
+                f"PDFRatio_{family}_Lower68CL": lower_ratio,
+                f"PDFRatio_{family}_Upper68CL": upper_ratio,
+                f"DileptonKFactorFine_{family}_Central": central,
+                f"DileptonKFactorFine_{family}_LowerRMS": lower,
+                f"DileptonKFactorFine_{family}_UpperRMS": upper,
+            }
+        )
+    return output
+
+
+def build_nlo_scale_output_histograms(general, results):
+    """Build modern and exact legacy-compatible NLO scale output keys.
+
+    Args:
+        general: Filled common dilepton histograms.
+        results: Calculated scale result histograms.
+
+    Returns:
+        Public output histogram mapping.
+    """
+
+    mass_profile = profile_to_weight_histogram(general["mass_profile"])
+    return {
+        "DiLeptonMassGeneralRough": general["rough"],
+        "DiLeptonMassGeneralFine": general["fine"],
+        "DiLeptonMassGeneralNominal": general["nominal"],
+        "DiLeptonMass_BornSelected": general["born_selected"],
+        "DiLeptonMass_BareSelected": general["bare_selected"],
+        "DiLeptonMassScaleCentral": results["central"],
+        "DiLeptonMassScaleLowerEnvelope": results["lower"],
+        "DiLeptonMassScaleUpperEnvelope": results["upper"],
+        "DiLeptonMassScaleStatistical": results["statistical"],
+        "DileptonKFactorFine_mu10": results["central"],
+        "DileptonKFactorFine_lowerenv": results["lower"],
+        "DileptonKFactorFine_upperenv": results["upper"],
+        "DileptonKFactorProfile": mass_profile,
+        "DiLeptonMassProfile": mass_profile,
+    }
+
+
+def load_histogram_pickle(path):
+    """Load and normalize the repository's histogram pickle format.
+
+    Args:
+        path: Pickle file containing ``name -> [histogram]`` or direct values.
+
+    Returns:
+        Mapping from public key to one Boost histogram.
+
+    Raises:
+        TypeError: The pickle does not contain a dictionary or a value is not
+            a histogram.
+    """
+
+    with open(path, "rb") as input_file:
+        payload = pickle.load(input_file)
+    if not isinstance(payload, dict):
+        raise TypeError(f"Histogram pickle must contain a dictionary: {path}")
+    histograms = {}
+    for key, value in payload.items():
+        histogram = value[0] if isinstance(value, (list, tuple)) else value
+        if not isinstance(histogram, bh.Histogram):
+            raise TypeError(f"Histogram key '{key}' in {path} is not a histogram.")
+        histograms[key] = histogram
+    return histograms
+
+
+def require_histogram(histograms, key, source_name="histogram file"):
+    """Return one required histogram with a contextual missing-key error.
+
+    Args:
+        histograms: Histogram mapping.
+        key: Required public histogram key.
+        source_name: Human-readable input name for errors.
+
+    Returns:
+        Requested histogram.
+
+    Raises:
+        KeyError: The key is absent.
+    """
+
+    if key not in histograms:
+        raise KeyError(f"Missing histogram '{key}' in {source_name}.")
+    return histograms[key]
+
+
+def plot_dilepton_histogram(histogram, output_path):
+    """Plot one selected Bare dilepton spectrum with statistical errors.
+
+    Args:
+        histogram: Weighted dilepton-mass histogram.
+        output_path: Destination image path.
+    """
+
+    values = histogram.view().value
+    errors = np.sqrt(histogram.view().variance)
+    fig, axis = plt.subplots()
+    axis.stairs(values, histogram.axes[0].edges, color="black", linewidth=2)
+    axis.errorbar(
+        statistical_marker_centers(
+            histogram,
+            nominal_bins=VARIATION_BINS,
+        ),
+        values,
+        yerr=errors,
+        color="black",
+        linestyle="",
+        marker=".",
+        label="Statistical uncertainty",
+    )
+    axis.set_xlim(histogram.axes[0].edges[0], DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel(r"$\sigma$ [fb]")
+    axis.legend(fontsize=14)
+    fig.tight_layout()
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_selected_born_bare(born_histogram, bare_histogram, output_path):
+    """Plot Bare-selected Born/Bare masses and their Bare-over-Born ratio.
+
+    Args:
+        born_histogram: Born masses filled with the Bare-derived mask.
+        bare_histogram: Bare masses filled with the same mask.
+        output_path: Destination image path.
+    """
+
+    validate_matching_histogram_axes(born_histogram, bare_histogram)
+    born_values = born_histogram.view().value
+    bare_values = bare_histogram.view().value
+    ratio = np.full_like(bare_values, np.nan, dtype=float)
+    np.divide(bare_values, born_values, out=ratio, where=born_values != 0)
+    fig, (spectrum_axis, ratio_axis) = plt.subplots(
+        2,
+        1,
+        sharex=True,
+        constrained_layout=True,
+        gridspec_kw={"height_ratios": [3, 1]},
+    )
+    edges = born_histogram.axes[0].edges
+    spectrum_axis.stairs(
+        born_values,
+        edges,
+        color="black",
+        label="Born leptons (Bare-selected)",
+    )
+    spectrum_axis.stairs(
+        bare_values,
+        edges,
+        color="teal",
+        label="Bare leptons (Bare-selected)",
+    )
+    spectrum_axis.set_ylabel(r"$\sigma$ [fb]")
+    spectrum_axis.legend(fontsize=14)
+    ratio_axis.axhline(1.0, color="black", linewidth=1)
+    ratio_axis.stairs(ratio, edges, color="teal")
+    ratio_axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    ratio_axis.set_ylabel("Bare / Born")
+    ratio_axis.set_ylim(0.5, 1.5)
+    spectrum_axis.set_xlim(20, DILEPTON_MASS_PLOT_MAX)
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_nlo_pdf_central_comparison(results, reference, output_path):
+    """Plot the CT09MCS reference and every NLO PDF central prediction.
+
+    Args:
+        results: Calculated NLO PDF family results.
+        reference: Normalized CT09MCS histogram.
+        output_path: Destination image path.
+    """
+
+    fig, axis = plt.subplots()
+    primary = results["PDF4LHC21"]["band"]
+    settings = NLO_PDF_FAMILIES["PDF4LHC21"]
+    axis.fill_between(
+        primary[0].axes[0].edges,
+        step_values(primary[1].view().value),
+        step_values(primary[2].view().value),
+        step="post",
+        color=settings["color"],
+        alpha=0.2,
+        label="PDF4LHC21 68% CL",
+    )
+    axis.stairs(
+        reference.view().value,
+        reference.axes[0].edges,
+        color="black",
+        label="CT09MCS",
+    )
+    for family, settings in NLO_PDF_FAMILIES.items():
+        central = results[family]["band"][0]
+        axis.stairs(
+            central.view().value,
+            central.axes[0].edges,
+            color=settings["color"],
+            label=settings["label"],
+        )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel(r"$\sigma$ [fb]")
+    axis.legend(fontsize=13)
+    fig.tight_layout()
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_nlo_pdf_family(family, results, output_folder):
+    """Plot one NLO PDF family with the PDF4LHC21 reference uncertainty.
+
+    Args:
+        family: Key from :data:`NLO_PDF_FAMILIES`.
+        results: Calculated NLO PDF family results.
+        output_folder: Destination figure folder.
+    """
+
+    settings = NLO_PDF_FAMILIES[family]
+    central, lower, upper = results[family]["band"]
+    statistical = results[family]["statistical"]
+    edges = central.axes[0].edges
+    primary_settings = NLO_PDF_FAMILIES["PDF4LHC21"]
+    primary_central, primary_lower, primary_upper = results["PDF4LHC21"][
+        "band"
+    ]
+    primary_lower_ratio, primary_central_ratio, primary_upper_ratio = results[
+        "PDF4LHC21"
+    ]["ratio"]
+    fig, axis = plt.subplots()
+    if family != "PDF4LHC21":
+        axis.fill_between(
+            primary_central.axes[0].edges,
+            step_values(primary_lower.view().value),
+            step_values(primary_upper.view().value),
+            step="post",
+            facecolor="none",
+            edgecolor=primary_settings["color"],
+            hatch="///",
+            linewidth=0.8,
+            alpha=0.45,
+            label="PDF4LHC21 68% CL uncertainty",
+        )
+    axis.stairs(
+        central.view().value,
+        edges,
+        color=settings["color"],
+        label=settings["label"],
+    )
+    axis.fill_between(
+        edges,
+        step_values(lower.view().value),
+        step_values(upper.view().value),
+        step="post",
+        color=settings["color"],
+        alpha=0.25,
+        label=settings["method_label"],
+    )
+    axis.errorbar(
+        statistical_marker_centers(statistical, nominal_bins=VARIATION_BINS),
+        statistical.view().value,
+        yerr=np.sqrt(statistical.view().variance),
+        color="black",
+        linestyle="",
+        marker=".",
+        label="Statistical uncertainty",
+    )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel(r"$\sigma$ [fb]")
+    axis.legend(fontsize=13)
+    fig.tight_layout()
+    fig.savefig(
+        os.path.join(output_folder, f"DiLeptonMassPDFVariations_{family}.png")
+    )
+    plt.close(fig)
+
+    lower_ratio, central_ratio, upper_ratio = results[family]["ratio"]
+    populated = central.view().value != 0
+    lower_values = np.where(populated, lower_ratio.view().value, np.nan)
+    central_values = np.where(populated, central_ratio.view().value, np.nan)
+    upper_values = np.where(populated, upper_ratio.view().value, np.nan)
+    primary_populated = primary_central.view().value != 0
+    primary_lower_values = np.where(
+        primary_populated,
+        primary_lower_ratio.view().value,
+        np.nan,
+    )
+    primary_central_values = np.where(
+        primary_populated,
+        primary_central_ratio.view().value,
+        np.nan,
+    )
+    primary_upper_values = np.where(
+        primary_populated,
+        primary_upper_ratio.view().value,
+        np.nan,
+    )
+    fig, axis = plt.subplots()
+    axis.axhline(1.0, color="black", linewidth=1)
+    axis.stairs(central_values, edges, color=settings["color"])
+    axis.fill_between(
+        edges,
+        step_values(lower_values),
+        step_values(upper_values),
+        step="post",
+        color=settings["color"],
+        alpha=0.25,
+    )
+    if family != "PDF4LHC21":
+        axis.fill_between(
+            primary_central.axes[0].edges,
+            step_values(primary_lower_values),
+            step_values(primary_upper_values),
+            step="post",
+            facecolor="none",
+            edgecolor=primary_settings["color"],
+            hatch="///",
+            linewidth=0.8,
+            alpha=0.45,
+            label="PDF4LHC21 68% CL uncertainty",
+        )
+        axis.legend(fontsize=12)
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_ylim(
+        *centered_ratio_limits(
+            lower_values,
+            central_values,
+            upper_values,
+            primary_lower_values,
+            primary_central_values,
+            primary_upper_values,
+        )
+    )
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel("PDF / central")
+    fig.tight_layout()
+    fig.savefig(
+        os.path.join(
+            output_folder,
+            f"DiLeptonMassPDFVariations_Ratio_{family}.png",
+        )
+    )
+    plt.close(fig)
+
+
+def plot_pdf_reweight(histogram, output_path):
+    """Plot a PDF4LHC21-over-CT09MCS reweight factor.
+
+    Args:
+        histogram: Reweight-factor histogram.
+        output_path: Destination image path.
+    """
+
+    values = histogram.view().value
+    errors = np.sqrt(histogram.view().variance)
+    visible = np.isfinite(values)
+    shown = np.where(visible, values, np.nan)
+    fig, axis = plt.subplots()
+    axis.stairs(
+        shown,
+        histogram.axes[0].edges,
+        color="purple",
+        label="PDF4LHC21 / CT09MCS",
+    )
+    axis.errorbar(
+        statistical_marker_centers(histogram, nominal_bins=VARIATION_BINS),
+        shown,
+        yerr=np.where(visible, errors, np.nan),
+        color="black",
+        linestyle="",
+        marker=".",
+    )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel("PDF reweight factor")
+    axis.legend(fontsize=14)
+    fig.tight_layout()
+    fig.savefig(output_path)
+    plt.close(fig)
+
+
+def plot_nlo_scale_variations(
+    results,
+    spectrum_output_path,
+    ratio_output_path,
+):
+    """Plot an NLO seven-point scale spectrum and central-normalized envelope.
+
+    Args:
+        results: Calculated NLO scale results.
+        spectrum_output_path: Destination spectrum image path.
+        ratio_output_path: Destination scale-ratio image path.
+    """
+
+    central = results["central"]
+    lower = results["lower"]
+    upper = results["upper"]
+    statistical = results["statistical"]
+    edges = central.axes[0].edges
+    fig, axis = plt.subplots()
+    axis.stairs(
+        central.view().value,
+        edges,
+        color="purple",
+        label="PDF4LHC21 central",
+    )
+    axis.fill_between(
+        edges,
+        step_values(lower.view().value),
+        step_values(upper.view().value),
+        step="post",
+        color="purple",
+        alpha=0.25,
+        label="Seven-point scale envelope",
+    )
+    axis.errorbar(
+        statistical_marker_centers(statistical, nominal_bins=VARIATION_BINS),
+        statistical.view().value,
+        yerr=np.sqrt(statistical.view().variance),
+        color="black",
+        linestyle="",
+        marker=".",
+        label="Statistical uncertainty",
+    )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel(r"$\sigma$ [fb]")
+    axis.legend(fontsize=13)
+    fig.tight_layout()
+    fig.savefig(spectrum_output_path)
+    plt.close(fig)
+
+    central_values = central.view().value
+    lower_ratio = np.full_like(central_values, np.nan, dtype=float)
+    upper_ratio = np.full_like(central_values, np.nan, dtype=float)
+    valid = central_values != 0
+    np.divide(lower.view().value, central_values, out=lower_ratio, where=valid)
+    np.divide(upper.view().value, central_values, out=upper_ratio, where=valid)
+    fig, axis = plt.subplots()
+    axis.axhline(1.0, color="black", linewidth=1)
+    axis.fill_between(
+        edges,
+        step_values(lower_ratio),
+        step_values(upper_ratio),
+        step="post",
+        color="purple",
+        alpha=0.25,
+    )
+    axis.set_xlim(0, DILEPTON_MASS_PLOT_MAX)
+    axis.set_ylim(0.8, 1.2)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel("Scale / central")
+    fig.tight_layout()
+    fig.savefig(ratio_output_path)
+    plt.close(fig)

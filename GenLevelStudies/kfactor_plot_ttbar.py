@@ -1,427 +1,376 @@
-""" Program to compute the K-factor reweighting for ttbar and DFDY process.
+"""Plot ttbar scale-variation k-factors from NLO and LO histogram files.
 
-Program to compute the K-factor reweighting for ttbar and DFDY process.  
-The input for this program should be the lower envelope histogram pickle file,
-central value histogram pickle file, and the upper envelope histogram pickle 
-file in that order.  You may need to change the starting values for each of the
-central value, lower/upper env histograms to get them to converge correctly.
+The first input is the NLO scale histogram pickle and the second input is the
+constant-weight LO histogram pickle. Additional parser inputs are ignored.
+
+Example:
+    conda run -n hep python GenLevelStudies/kfactor_plot_ttbar.py \
+        GenLevelStudies/Histograms/ttbar_NLO_Scale.pkl \
+        GenLevelStudies/Histograms/ttbar_LO.pkl -p -o ttbar_Scale_KFactor
 """
 
-# Imports
-# Standard Library Imports
 import os
-import pdb
-import pickle
 import sys
-import logging
-import array
-from collections import namedtuple
-# Scikit Imports
-import numpy as np
+import warnings
+
 import matplotlib.pyplot as plt
-from scipy.interpolate import make_interp_spline, BSpline
-# HEP Imports
-import ROOT
-from hepunits.units import MeV, GeV
-import awkward as ak
-import uproot
-import boost_histogram as bh
-import iminuit
-from iminuit import minimize  # has same interface as scipy.optimize.minimize
-from iminuit import Minuit, describe
-from iminuit.cost import LeastSquares
-# Personal Imports
+import numpy as np
+from iminuit import Minuit
+
 import AnalysisTools as at
 
-# Functions
-# Flat function
-def flat(x, a):
-    return(0*x + a)
 
-# Linear function
-def linear(x, a, b):
-    return(a*x + b)
+FIT_SEEDS = {
+    "central": (1.35, 0.60, -0.008),
+    "lower": (1.25, 0.55, -0.009),
+    "upper": (1.40, 0.88, -0.013),
+}
 
-# Exponental Decay function
+FIT_LIMITS = {
+    "central": ((0.5, 3.0), (0.4, 0.9), (-0.03, -0.001)),
+    "lower": ((0.4, 3.0), (0.3, 0.8), (-0.03, -0.001)),
+    "upper": ((0.5, 3.0), (0.7, 1.05), (-0.04, -0.002)),
+}
+SCALE_RATIO_LIMITS = (0.6, 1.4)
+
+
 def exp_decay(x, a, b, c):
-    return(a*np.exp(c*x) + b)
+    """Evaluate the established ttbar exponential k-factor model.
 
-# Parse inputs
-parser = at.Parser(sys.argv[1:])
-args = parser.args
-cross_section = args.cross_section # Cross section in fb
-luminosity = args.luminosity # Luminosity in fb^-1
-file_list = [file.name for file in args.input_files]
-ofile_name = args.output
-logging.info(f"Arguments: {args}")
+    Args:
+        x: Dilepton masses in GeV.
+        a: Exponential amplitude.
+        b: Asymptotic offset.
+        c: Exponential slope.
 
-# Define Variables
+    Returns:
+        Model values at ``x``.
+    """
 
-# Retrieve Histos
-# Here data are the histograms and index is the index of the file in the
-# list of files. So data_list looks like:
-# data_list[1] = dictionary first file's histograms
-# The dictionary looks like
-# dict[Histogram Tag] = Histogram
-with open(file_list[0], 'rb') as f:
-    data = pickle.load(f)
+    return a * np.exp(c * x) + b
 
-# Grab Histograms from File.
-central_hist = data["DileptonKFactorFine_mu10"][0]
-lower_hist = data["DileptonKFactorFine_lowerenv"][0]
-upper_hist = data["DileptonKFactorFine_upperenv"][0]
-profile_hist = data["DiLeptonMassProfile"][0]
 
-# Fit K-Factor
-fit_func = exp_decay
-# Central Value Fit
-least_squares = LeastSquares(
-    profile_hist.view().value, 
-    central_hist.view().value, 
-    np.sqrt(central_hist.view().variance), 
-    fit_func
-)
-# m = Minuit(least_squares, a = 1)  # Starting values for DFDY flat fit.
-m = Minuit(least_squares, a = 0.5, b = 0.88, c = -0.02)  # Starting values for ttbar exponential fit.
-m.limits = [(0, 20), (0.6, 0.9), (None, None)] # Bounds for ttbar exponential fit.
-m.migrad()  # finds minimum of least_squares function
-m.hesse()  # accurately computes uncertainties
-print("Central Value Fit Info:")
-print(f"chi^2/n_dof = {m.fval:.1f} / {m.ndof:.0f} = {m.fmin.reduced_chi2:.1f}")
-for p, v, e in zip(m.parameters, m.values, m.errors):
-    print(f"{p} = {v:.3f} +- {e:.3f}")
+def build_scale_kfactors(nlo_histograms, lo_histograms):
+    """Divide NLO scale predictions by the constant-weight LO spectrum.
 
-# Lower Envelope Fit
-lowerenv_least_squares = LeastSquares(
-    profile_hist.view().value, 
-    lower_hist.view().value, 
-    np.sqrt(lower_hist.view().variance), 
-    fit_func
-)
-# lowerenv_m = Minuit(lowerenv_least_squares, a = 0.8)  # Starting values for DFDY flat fit.
-lowerenv_m = Minuit(lowerenv_least_squares, a = 0.5, b = 0.75, c = -0.1)  # Starting values for ttbar exponential fit.
-lowerenv_m.limits = [(0.1, 5), (0.5, 0.8), (-0.2, 0)] # Bounds for ttbar exponential fit.
-# lowerenv_m = Minuit(least_squares, a = 0.5, b = 0.88, c = -0.02)  # Starting values for ttbar exponential fit.
-# lowerenv_m.limits = [(0, 20), (0.6, 1), (None, None)] # Bounds for ttbar exponential fit.
-lowerenv_m.migrad()  # finds minimum of least_squares function
-lowerenv_m.hesse()  # accurately computes uncertainties
-print("Lower Envelope Fit Info:")
-print(f"chi^2/n_dof = {lowerenv_m.fval:.1f} / {lowerenv_m.ndof:.0f} = {lowerenv_m.fmin.reduced_chi2:.1f}")
-for p, v, e in zip(lowerenv_m.parameters, lowerenv_m.values, lowerenv_m.errors):
-    print(f"{p} = {v:.3f} +- {e:.3f}")
+    Args:
+        nlo_histograms: NLO histogram mapping.
+        lo_histograms: LO histogram mapping.
 
-# Upper Envelope Fit
-upperenv_least_squares = LeastSquares(
-    profile_hist.view().value, 
-    upper_hist.view().value, 
-    np.sqrt(upper_hist.view().variance), 
-    fit_func
-)
-# upperenv_m = Minuit(upperenv_least_squares, a = 1.5)  # Starting values for DFDY flat fit.
-upperenv_m = Minuit(upperenv_least_squares, a = 0.8, b = 1.0, c = -0.01)  # Starting values for ttbar exponential fit.
-upperenv_m.limits = [(0.6, 2), (0.9, 1.1), (None, None)] # Bounds for ttbar exponential fit.
-# upperenv_m = Minuit(least_squares, a = 0.5, b = 0.88, c = -0.02)  # Starting values for ttbar exponential fit.
-# upperenv_m.limits = [(0, 20), (0.8, 1), (None, None)] # Bounds for ttbar exponential fit.
-upperenv_m.migrad()  # finds minimum of least_squares function
-upperenv_m.hesse()  # accurately computes uncertainties
-print("Upper Envelope Fit Info:")
-print(f"chi^2/n_dof = {upperenv_m.fval:.1f} / {upperenv_m.ndof:.0f} = {upperenv_m.fmin.reduced_chi2:.1f}")
-for p, v, e in zip(upperenv_m.parameters, upperenv_m.values, upperenv_m.errors):
-    print(f"{p} = {v:.3f} +- {e:.3f}")
+    Returns:
+        Derived scale k-factor histogram mapping.
+    """
 
-# Calc Ratio Hists
-lowerenv_ratio_hist, central_ratio_hist, upperenv_ratio_hist = at.calc_rms_ratio_hists(
-    central_hist, lower_hist, upper_hist
-)
-
-# # Save Figures
-folder_path = at.create_folder_path(ofile_name, args.testing)
-os.chdir(folder_path)
-# K-Factor with scale variations
-fig, axs = plt.subplots(
-    2, 1, sharex=True,
-    height_ratios=[4, 1],
-    squeeze=False
-)
-plt.subplots_adjust(top=0.85)
-x_fine = np.linspace(central_hist.axes[0].edges[0], central_hist.axes[0].edges[-1], 300)
-axs[0][0].stairs(
-    central_hist.view().value, 
-    edges=central_hist.axes[0].edges,
-    color="black"
-)
-axs[0][0].errorbar(
-    profile_hist.view().value, central_hist.view().value,
-    ecolor = "black",
-    linestyle = "",
-    yerr = np.sqrt(central_hist.view().variance),
-    label="Statistical Error"
-)
-axs[0][0].plot(
-    x_fine, 
-    fit_func(x_fine, *m.values),
-    color="black", label="Central Value Fit"
-)
-axs[0][0].fill_between(
-    x_fine, 
-    fit_func(x_fine, *lowerenv_m.values), 
-    fit_func(x_fine, *upperenv_m.values), 
-    color='blue', alpha=0.3, label='Scale Envelope'
-)
-# axs[0][0].errorbar(
-#     profile_hist.view().value,
-#     lower_hist.view().value,
-#     ecolor = "blue",
-#     linestyle = "",
-#     yerr = np.sqrt(lower_hist.view().variance),
-#     label="Lower Envelope Statistical Error"
-# )
-# axs[0][0].errorbar(
-#     profile_hist.view().value,
-#     upper_hist.view().value,
-#     ecolor = "red",
-#     linestyle = "",
-#     yerr = np.sqrt(upper_hist.view().variance),
-#     label="Upper Envelope Statistical Error"
-# )
-# Ratio Plot
-axs[1][0].stairs(
-    central_ratio_hist.view().value, 
-    edges=central_ratio_hist.axes[0].edges,
-    color="black",
-    zorder=3
-)
-axs[1][0].bar(
-    x=central_ratio_hist.axes[0].centers, 
-    height=(upperenv_ratio_hist.view().value - lowerenv_ratio_hist.view().value), 
-    bottom=lowerenv_ratio_hist.view().value, 
-    width=central_ratio_hist.axes[0].widths, 
-    linewidth=0, 
-    color="blue", 
-    alpha=0.25, 
-#     label="CT18NLO Envelope"
-)
-
-# Setting axes and legend
-ymax = max(upper_hist.view().value)
-axs[0][0].set_ylim((0, 1.15*ymax))
-axs[0][0].set_xlim((0, 300))
-axs[1][0].set_ylim((0.8, 1.2))
-axs[0][0].set_title("")
-axs[1][0].set_xlabel("$M_{e \\mu} (GeV)$")
-axs[0][0].set_ylabel("K-Factor")
-axs[1][0].set_ylabel("$\\frac{\\sigma (K)}{(K)}$")
-hist_handles, hist_labels = axs[0][0].get_legend_handles_labels()
-axs[0][0].legend(hist_handles, hist_labels)
-# Setting fit box above legend
-# bbox = axs.legend().get_window_extent().transformed(axs.transAxes.inverted())
-# text_x = bbox.x0 + 0.1
-# text_y = bbox.y1 + 0.05  # small offset below the legend
-# axs.text(
-#     text_x, text_y,
-#     f"$\\chi^2$/$n_\\mathrm{{dof}}$ = {m.fval:.1f} / {m.ndof:.0f} = {m.fmin.reduced_chi2:.1f}",
-#     transform=axs.transAxes,
-#     fontsize=axs.legend().get_texts()[0].get_fontsize(),
-#     verticalalignment='top',
-#     # bbox=dict(boxstyle="round,pad=0.3", fc='white', ec='black')
-# )
-# Slightly fancy to remove whitespace
-fig.savefig('KFactorwScaleVariations.png')
-plt.close()
-
-# K-Factor with scale variations and scale histograms
-fig, axs = plt.subplots(
-    2, 1, sharex=True,
-    height_ratios=[4, 1],
-    squeeze=False
-)
-plt.subplots_adjust(top=0.85)
-x_fine = np.linspace(central_hist.axes[0].edges[0], central_hist.axes[0].edges[-1], 300)
-axs[0][0].stairs(
-    central_hist.view().value, 
-    edges=central_hist.axes[0].edges,
-    color="black"
-)
-axs[0][0].errorbar(
-    profile_hist.view().value, central_hist.view().value,
-    ecolor = "black",
-    linestyle = "",
-    yerr = np.sqrt(central_hist.view().variance),
-    label="Statistical Error"
-)
-axs[0][0].plot(
-    x_fine, 
-    fit_func(x_fine, *m.values),
-    color="black", label="Central Value Fit"
-)
-axs[0][0].fill_between(
-    x_fine, 
-    fit_func(x_fine, *lowerenv_m.values), 
-    fit_func(x_fine, *upperenv_m.values), 
-    color='blue', alpha=0.3, label='Scale Envelope'
-)
-axs[0][0].stairs(
-    upper_hist.view().value, 
-    edges=central_hist.axes[0].edges,
-    color="blue",
-    linestyle=':',
-    label="Scale Histogram"
-)
-axs[0][0].stairs(
-    lower_hist.view().value, 
-    edges=central_hist.axes[0].edges,
-    color="blue",
-    linestyle=':',
-)
-# axs[0][0].errorbar(
-#     profile_hist.view().value,
-#     lower_hist.view().value,
-#     ecolor = "blue",
-#     linestyle = "",
-#     yerr = np.sqrt(lower_hist.view().variance),
-#     label="Lower Envelope Statistical Error"
-# )
-# axs[0][0].errorbar(
-#     profile_hist.view().value,
-#     upper_hist.view().value,
-#     ecolor = "red",
-#     linestyle = "",
-#     yerr = np.sqrt(upper_hist.view().variance),
-#     label="Upper Envelope Statistical Error"
-# )
-# Ratio Plot
-axs[1][0].stairs(
-    central_ratio_hist.view().value, 
-    edges=central_ratio_hist.axes[0].edges,
-    color="black",
-    zorder=3
-)
-axs[1][0].bar(
-    x=central_ratio_hist.axes[0].centers, 
-    height=(upperenv_ratio_hist.view().value - lowerenv_ratio_hist.view().value), 
-    bottom=lowerenv_ratio_hist.view().value, 
-    width=central_ratio_hist.axes[0].widths, 
-    linewidth=0, 
-    color="blue", 
-    alpha=0.25, 
-#     label="CT18NLO Envelope"
-)
-
-# Setting axes and legend
-ymax = max(upper_hist.view().value)
-axs[0][0].set_ylim((0, 1.15*ymax))
-axs[0][0].set_xlim((0, 300))
-axs[1][0].set_ylim((0.8, 1.2))
-axs[0][0].set_title("")
-axs[1][0].set_xlabel("$M_{e \\mu} (GeV)$")
-axs[0][0].set_ylabel("K-Factor")
-axs[1][0].set_ylabel("$\\frac{\\sigma (K)}{(K)}$")
-hist_handles, hist_labels = axs[0][0].get_legend_handles_labels()
-axs[0][0].legend(hist_handles, hist_labels)
-# Setting fit box above legend
-# bbox = axs.legend().get_window_extent().transformed(axs.transAxes.inverted())
-# text_x = bbox.x0 + 0.1
-# text_y = bbox.y1 + 0.05  # small offset below the legend
-# axs.text(
-#     text_x, text_y,
-#     f"$\\chi^2$/$n_\\mathrm{{dof}}$ = {m.fval:.1f} / {m.ndof:.0f} = {m.fmin.reduced_chi2:.1f}",
-#     transform=axs.transAxes,
-#     fontsize=axs.legend().get_texts()[0].get_fontsize(),
-#     verticalalignment='top',
-#     # bbox=dict(boxstyle="round,pad=0.3", fc='white', ec='black')
-# )
-# Slightly fancy to remove whitespace
-fig.savefig('KFactorwScaleVariationsAndHistograms.png')
-plt.close()
-
-# Plot reweight histogram with errors
-fig, axs = plt.subplots()
-plt.subplots_adjust(top=0.85)
-axs.bar(
-    central_hist.axes[0].centers,
-    central_hist.view().value,
-    width = central_hist.axes[0].widths,
-    # yerr = np.sqrt(kfactor_hist_list[1].view().variance),
-    fill = False,
-    label = "Reweight Factor"
+    denominator = at.require_histogram(
+        lo_histograms,
+        "DileptonKFactorFine",
+        "LO histogram file",
     )
-axs.errorbar(
-    profile_hist.view().value,
-    central_hist.view().value,
-    ecolor = "black",
-    linestyle = "",
-    # width = kfactor_hist_list[1].axes[0].widths,
-    yerr = np.sqrt(central_hist.view().variance),
-    label="Statistical Error"
-)
-# axs.plot(
-#     kfactor_hist_list[1].axes[0].edges, 
-#     fit_func(kfactor_hist_list[1].axes[0].edges, *m.values),
-#     label = "Fit"
-# )
-ymax = np.max(
-    central_hist.view().value 
-    + np.sqrt(central_hist.view().variance)
-)
-axs.set_ylim((0, 1.15*ymax))
-axs.set_xlim((0, 300))
-axs.set_title("")
-axs.set_xlabel("$M_{e \\mu} (GeV)$")
-axs.set_ylabel("Reweight Factor (NLO/LO)")
-# hist_handles, hist_labels = axs.get_legend_handles_labels()
-# axs.legend(hist_handles, hist_labels)
-# Slightly fancy to remove whitespace
-fig.savefig('KFactorwErrors.png')
-plt.close()
+    central_numerator = at.require_histogram(
+        nlo_histograms,
+        "DiLeptonMassScaleStatistical",
+        "NLO scale histogram file",
+    )
+    lower_numerator = at.require_histogram(
+        nlo_histograms,
+        "DiLeptonMassScaleLowerEnvelope",
+        "NLO scale histogram file",
+    )
+    upper_numerator = at.require_histogram(
+        nlo_histograms,
+        "DiLeptonMassScaleUpperEnvelope",
+        "NLO scale histogram file",
+    )
+    profile_key = (
+        "DileptonKFactorProfile"
+        if "DileptonKFactorProfile" in lo_histograms
+        else "DiLeptonMassProfile"
+    )
+    profile = at.require_histogram(
+        lo_histograms,
+        profile_key,
+        "LO histogram file",
+    )
+    central = at.divide_bh_histograms(central_numerator, denominator)
+    lower = at.divide_bh_histograms(lower_numerator, denominator)
+    upper = at.divide_bh_histograms(upper_numerator, denominator)
+    return {
+        "KFactorScaleCentral": central,
+        "KFactorScaleLowerEnvelope": lower,
+        "KFactorScaleUpperEnvelope": upper,
+        "KFactorScaleMassProfile": profile,
+        "DileptonKFactorFine_mu10": central,
+        "DileptonKFactorFine_lowerenv": lower,
+        "DileptonKFactorFine_upperenv": upper,
+        "DiLeptonMassProfile": profile,
+    }
 
-# Create ROOT histogram
-# Save Histos in ROOT
-os.chdir(at.find_WW_path() + "/GenLevelStudies/Histograms")
-with uproot.recreate(ofile_name + ".root") as root_file:
-    n_params = len(upperenv_m.params)
-    param_bins = array.array(
-        'd', [float(x) for x in np.arange(-0.5, n_params, 1)]
-    )
-    # Central Parameter Hist
-    central_param_hist = ROOT.TH2D(
-        "Central K-Factor Parameterization Hist",
-        "Central K-Factor Parameterization Hist",
-        1,
-        array.array('d', [0,1]),
-        n_params,
-        param_bins
-    )
-    for index in range(n_params):
-        bin_index = central_param_hist.GetBin(1, index + 1)
-        central_param_hist.SetBinContent(bin_index, m.values[index])
-        central_param_hist.SetBinError(bin_index, m.errors[index])
-    root_file["central_rwgt_hist"] = central_param_hist
-    # Lower Parameter Hist
-    lower_param_hist = ROOT.TH2D(
-        "Lower K-Factor Parameterization Hist",
-        "Lower K-Factor Parameterization Hist",
-        1,
-        array.array('d', [0,1]),
-        n_params,
-        param_bins
-    )
-    for index in range(n_params):
-        bin_index = lower_param_hist.GetBin(1, index + 1)
-        lower_param_hist.SetBinContent(bin_index, lowerenv_m.values[index])
-        lower_param_hist.SetBinError(bin_index, lowerenv_m.errors[index])
-    root_file["lower_rwgt_hist"] = lower_param_hist
-    # Upper Parameter Hist
-    upper_param_hist = ROOT.TH2D(
-        "Upper K-Factor Parameterization Hist",
-        "Upper K-Factor Parameterization Hist",
-        1,
-        array.array('d', [0,1]),
-        n_params,
-        param_bins
-    )
-    for index in range(n_params):
-        bin_index = upper_param_hist.GetBin(1, index + 1)
-        upper_param_hist.SetBinContent(bin_index, upperenv_m.values[index])
-        upper_param_hist.SetBinError(bin_index, upperenv_m.errors[index])
-    root_file["upper_rwgt_hist"] = upper_param_hist
 
+def fit_exponential(histogram, profile, fit_name):
+    """Fit one k-factor curve, retaining an explicitly invalid fallback.
+
+    Args:
+        histogram: K-factor histogram to fit.
+        profile: LO mean-mass profile used as bin coordinates.
+        fit_name: ``central``, ``lower``, or ``upper``.
+
+    Returns:
+        Parameter array, validity flag, and fit-quality text.
+    """
+
+    values = np.asarray(histogram.view().value, dtype=float)
+    variances = np.asarray(histogram.view().variance, dtype=float)
+    coordinates = np.asarray(profile.view().value, dtype=float)
+    errors = np.sqrt(variances)
+    valid_bins = (
+        np.isfinite(values)
+        & np.isfinite(errors)
+        & np.isfinite(coordinates)
+        & (errors > 0)
+        & (coordinates > 0)
+        & (coordinates <= at.DILEPTON_MASS_PLOT_MAX)
+    )
+    seed = np.asarray(FIT_SEEDS[fit_name], dtype=float)
+    if np.count_nonzero(valid_bins) < 3:
+        warnings.warn(
+            f"{fit_name} exponential fit is underconstrained; drawing the "
+            "seed curve as an invalid fit.",
+            RuntimeWarning,
+        )
+        return seed, False, "underconstrained"
+    try:
+        fit_x = coordinates[valid_bins]
+        fit_y = values[valid_bins]
+        fit_error = errors[valid_bins]
+
+        def least_squares(a, b, c):
+            """Return chi-squared for the selected finite fit bins."""
+
+            residual = (fit_y - exp_decay(fit_x, a, b, c)) / fit_error
+            return float(np.sum(np.square(residual)))
+
+        minimizer = Minuit(
+            least_squares,
+            a=seed[0],
+            b=seed[1],
+            c=seed[2],
+        )
+        minimizer.limits = FIT_LIMITS[fit_name]
+        minimizer.migrad()
+        minimizer.hesse()
+        parameters = np.asarray(
+            [minimizer.values[name] for name in ("a", "b", "c")],
+            dtype=float,
+        )
+        fit_valid = bool(minimizer.valid and np.all(np.isfinite(parameters)))
+        number_degrees_of_freedom = int(np.count_nonzero(valid_bins) - 3)
+        quality = (
+            f"chi2/ndof={minimizer.fval:.2f}/{number_degrees_of_freedom}"
+            if np.isfinite(minimizer.fval)
+            else "non-finite objective"
+        )
+        if not fit_valid:
+            warnings.warn(
+                f"{fit_name} exponential fit is invalid ({quality}); drawing "
+                "the returned curve with an invalid-fit label.",
+                RuntimeWarning,
+            )
+        return parameters, fit_valid, quality
+    except Exception as error:
+        warnings.warn(
+            f"{fit_name} exponential fit failed ({error}); drawing the seed "
+            "curve as an invalid fit.",
+            RuntimeWarning,
+        )
+        return seed, False, str(error)
+
+
+def _relative_envelope(central, lower, upper):
+    """Calculate lower and upper scale envelopes relative to central.
+
+    Args:
+        central: Central k-factor histogram.
+        lower: Lower k-factor envelope.
+        upper: Upper k-factor envelope.
+
+    Returns:
+        Lower and upper relative arrays.
+    """
+
+    central_values = central.view().value
+    lower_ratio = np.full_like(central_values, np.nan, dtype=float)
+    upper_ratio = np.full_like(central_values, np.nan, dtype=float)
+    valid = np.isfinite(central_values) & (central_values != 0)
+    np.divide(lower.view().value, central_values, out=lower_ratio, where=valid)
+    np.divide(upper.view().value, central_values, out=upper_ratio, where=valid)
+    return lower_ratio, upper_ratio
+
+
+def plot_scale_kfactors(kfactors, output_folder):
+    """Create fitted, histogram-overlay, and statistical k-factor figures.
+
+    Args:
+        kfactors: Derived scale k-factor histogram mapping.
+        output_folder: Destination figure directory.
+    """
+
+    central = kfactors["KFactorScaleCentral"]
+    lower = kfactors["KFactorScaleLowerEnvelope"]
+    upper = kfactors["KFactorScaleUpperEnvelope"]
+    profile = kfactors["KFactorScaleMassProfile"]
+    fits = {
+        name: fit_exponential(histogram, profile, name)
+        for name, histogram in (
+            ("central", central),
+            ("lower", lower),
+            ("upper", upper),
+        )
+    }
+    x_fine = np.linspace(
+        central.axes[0].edges[0],
+        at.DILEPTON_MASS_PLOT_MAX,
+        500,
+    )
+    fit_values = {
+        name: exp_decay(x_fine, *fit[0]) for name, fit in fits.items()
+    }
+    lower_ratio, upper_ratio = _relative_envelope(central, lower, upper)
+
+    for include_histograms, file_name in (
+        (False, "KFactorwScaleVariations.png"),
+        (True, "KFactorwScaleVariationsAndHistograms.png"),
+    ):
+        fig, (spectrum_axis, ratio_axis) = plt.subplots(
+            2,
+            1,
+            sharex=True,
+            constrained_layout=True,
+            gridspec_kw={"height_ratios": [4, 1]},
+        )
+        spectrum_axis.stairs(
+            central.view().value,
+            central.axes[0].edges,
+            color="black",
+            label="Central k-factor",
+        )
+        spectrum_axis.errorbar(
+            profile.view().value,
+            central.view().value,
+            yerr=np.sqrt(central.view().variance),
+            color="black",
+            linestyle="",
+            marker=".",
+            label="Statistical uncertainty",
+        )
+        central_style = "-" if fits["central"][1] else "--"
+        central_label = (
+            "Central exponential fit"
+            if fits["central"][1]
+            else "Central invalid fit"
+        )
+        spectrum_axis.plot(
+            x_fine,
+            fit_values["central"],
+            color="black",
+            linestyle=central_style,
+            label=central_label,
+        )
+        spectrum_axis.fill_between(
+            x_fine,
+            np.minimum(fit_values["lower"], fit_values["upper"]),
+            np.maximum(fit_values["lower"], fit_values["upper"]),
+            color="blue",
+            alpha=0.25,
+            label=(
+                "Scale-envelope fits"
+                if fits["lower"][1] and fits["upper"][1]
+                else "Scale-envelope invalid fits"
+            ),
+        )
+        if include_histograms:
+            spectrum_axis.stairs(
+                lower.view().value,
+                lower.axes[0].edges,
+                color="blue",
+                linestyle=":",
+                label="Scale-envelope histograms",
+            )
+            spectrum_axis.stairs(
+                upper.view().value,
+                upper.axes[0].edges,
+                color="blue",
+                linestyle=":",
+            )
+        ratio_axis.axhline(1.0, color="black", linewidth=1)
+        ratio_axis.fill_between(
+            central.axes[0].edges,
+            at.step_values(lower_ratio),
+            at.step_values(upper_ratio),
+            step="post",
+            color="blue",
+            alpha=0.25,
+        )
+        spectrum_axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
+        spectrum_axis.set_ylabel("K-factor")
+        spectrum_axis.legend(fontsize=13)
+        ratio_axis.set_ylim(*SCALE_RATIO_LIMITS)
+        ratio_axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+        ratio_axis.set_ylabel("Scale / central")
+        fig.savefig(os.path.join(output_folder, file_name))
+        plt.close(fig)
+
+    fig, axis = plt.subplots()
+    axis.stairs(
+        central.view().value,
+        central.axes[0].edges,
+        color="black",
+        label="NLO / LO",
+    )
+    axis.errorbar(
+        profile.view().value,
+        central.view().value,
+        yerr=np.sqrt(central.view().variance),
+        color="black",
+        linestyle="",
+        marker=".",
+        label="Propagated statistical uncertainty",
+    )
+    axis.set_xlim(0, at.DILEPTON_MASS_PLOT_MAX)
+    axis.set_xlabel(r"$m(e\mu)$ [GeV]")
+    axis.set_ylabel("Reweight factor (NLO/LO)")
+    axis.legend(fontsize=14)
+    fig.tight_layout()
+    fig.savefig(os.path.join(output_folder, "KFactorwErrors.png"))
+    plt.close(fig)
+
+    for name, (_, valid, quality) in fits.items():
+        state = "valid" if valid else "invalid"
+        print(f"{name.capitalize()} fit: {state}; {quality}")
+
+
+def main():
+    """Load NLO/LO histograms, calculate scale k-factors, and plot them."""
+
+    args = at.Parser(sys.argv[1:], min_num_files=2).args
+    nlo_path = args.input_files[0].name
+    lo_path = args.input_files[1].name
+    nlo_histograms = at.load_histogram_pickle(nlo_path)
+    lo_histograms = at.load_histogram_pickle(lo_path)
+    kfactors = build_scale_kfactors(nlo_histograms, lo_histograms)
+    figure_folder = at.create_folder_path(args.output, args.testing)
+    plot_scale_kfactors(kfactors, figure_folder)
+    root_path, pickle_path = at.save_histogram_outputs(args.output, kfactors)
+    print(f"NLO input: {nlo_path}")
+    print(f"LO input: {lo_path}")
+    print(f"Figures: {figure_folder}")
+    print(f"ROOT output: {root_path}")
+    print(f"Pickle output: {pickle_path}")
+    print(
+        "Run with: conda run -n hep python "
+        "GenLevelStudies/kfactor_plot_ttbar.py NLO.pkl LO.pkl "
+        "-p -o OUTPUT_NAME"
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -33,19 +33,11 @@ import AnalysisTools as at
 import matplotlib.pyplot as plt
 
 
-SCALE_BRANCH = "scale_variation_1"
-PDF4LHC21_BRANCH = "PDF_variation_PDF4LHC21_mc"
-PDF4LHC21_CENTRAL_MEMBER = "PDFMember0"
-NOMINAL_BINS = list(np.linspace(0, 100, 4)) + [150, 200, 2000]
-SEVEN_POINT_SCALES = (
-    (1.0, 1.0),
-    (0.5, 0.5),
-    (0.5, 1.0),
-    (1.0, 0.5),
-    (1.0, 2.0),
-    (2.0, 1.0),
-    (2.0, 2.0),
-)
+SCALE_BRANCH = at.NLO_SCALE_BRANCH
+PDF4LHC21_BRANCH = at.NLO_PDF4LHC21_BRANCH
+PDF4LHC21_CENTRAL_MEMBER = at.NLO_PDF4LHC21_CENTRAL_MEMBER
+NOMINAL_BINS = at.VARIATION_BINS
+SEVEN_POINT_SCALES = at.NLO_SCALE_POINTS
 CENTRAL_SCALE_INDEX = 0
 LEGEND_FONT_SIZE = 18
 NOMINAL_STATISTICAL_LAST_X = 250.0
@@ -66,23 +58,13 @@ def parse_lhe_scale_token(token):
     to 2.0.
     """
 
-    match = re.match(r"^([+-]?\d+)_(\d+)E_([+-]?\d+)$", token)
-    if match is None:
-        raise ValueError(f"Unrecognized LHE scale token: {token}")
-    integer, fraction, exponent = match.groups()
-    mantissa = float(f"{integer}.{fraction}")
-    return mantissa * np.power(10.0, int(exponent))
+    return at.parse_lhe_scale_token(token)
 
 
 def parse_scale_field_name(field_name):
     """Return ``(muR, muF)`` from an LHE scale-variation field name."""
 
-    match = re.match(r"^dyn_[^_]+_muR_(.+)_muF_(.+)$", field_name)
-    if match is None:
-        raise ValueError(f"Unrecognized scale-variation field: {field_name}")
-    mu_r = parse_lhe_scale_token(match.group(1))
-    mu_f = parse_lhe_scale_token(match.group(2))
-    return float(mu_r), float(mu_f)
+    return at.parse_nlo_scale_field(field_name)
 
 
 def inspect_scale_schema(file_names):
@@ -93,71 +75,7 @@ def inspect_scale_schema(file_names):
         order, the central row index, and the CT09MCS branch alias.
     """
 
-    required_particles = {
-        "BornLepton",
-        "BornAntiLepton",
-        "BareLepton",
-        "BareAntiLepton",
-    }
-    expected_fields = None
-    expected_ct09 = None
-    for file_name in file_names:
-        with uproot.open(file_name) as root_file:
-            if "Tree" not in root_file:
-                raise KeyError(f"ROOT file has no 'Tree': {file_name}")
-            tree = root_file["Tree"]
-            branches = set(tree.keys(recursive=False))
-            missing_particles = required_particles - branches
-            if missing_particles:
-                raise KeyError(
-                    f"Missing particle branches in {file_name}: "
-                    f"{sorted(missing_particles)}"
-                )
-            for branch in (SCALE_BRANCH, PDF4LHC21_BRANCH):
-                if branch not in branches:
-                    raise KeyError(f"Missing branch '{branch}' in {file_name}")
-            file_ct09 = at.resolve_ct09mcs_weight_branch(branches)
-
-            scale_record = tree.arrays([SCALE_BRANCH], entry_stop=1)[SCALE_BRANCH]
-            point_to_field = {}
-            for field in scale_record.fields:
-                point = parse_scale_field_name(field)
-                if point in point_to_field:
-                    raise ValueError(
-                        f"Duplicate scale point {point} in branch {SCALE_BRANCH}."
-                    )
-                point_to_field[point] = field
-            missing_points = [
-                point for point in SEVEN_POINT_SCALES if point not in point_to_field
-            ]
-            if missing_points:
-                raise ValueError(
-                    f"Missing required seven-point scale members in {file_name}: "
-                    f"{missing_points}"
-                )
-            file_fields = [point_to_field[point] for point in SEVEN_POINT_SCALES]
-
-            pdf_fields = tree.arrays(
-                [PDF4LHC21_BRANCH],
-                entry_stop=1,
-            )[PDF4LHC21_BRANCH].fields
-            if PDF4LHC21_CENTRAL_MEMBER not in pdf_fields:
-                raise ValueError(
-                    f"{PDF4LHC21_BRANCH} has no {PDF4LHC21_CENTRAL_MEMBER}."
-                )
-
-            if expected_fields is None:
-                expected_fields = file_fields
-                expected_ct09 = file_ct09
-            elif file_fields != expected_fields:
-                raise ValueError(
-                    f"Scale fields in {file_name} do not match the first input."
-                )
-            elif file_ct09 != expected_ct09:
-                raise ValueError(
-                    f"CT09MCS alias in {file_name} does not match the first input."
-                )
-    return expected_fields, CENTRAL_SCALE_INDEX, expected_ct09
+    return at.inspect_nlo_scale_schema(file_names)
 
 
 def initialize_histograms(scale_fields):
@@ -260,63 +178,14 @@ def calculate_scale_results(
 ):
     """Normalize seven scale members and calculate their envelopes."""
 
-    at.validate_matching_histogram_axes(
+    return at.calculate_nlo_scale_results(
         general_histogram,
+        scale_histograms,
+        scale_fields,
+        central_index,
         pdf4lhc21_histogram,
         ct09_histogram,
-        *(scale_histograms[field] for field in scale_fields),
     )
-    general_view = general_histogram.view(flow=True)
-    pdf_view = pdf4lhc21_histogram.view(flow=True)
-    ct09_view = ct09_histogram.view(flow=True)
-
-    pdf_factor = at.calc_pdf_normalization_factor(
-        ct09_view.value,
-        general_view.value,
-    )
-    central_values = pdf_view.value * pdf_factor
-    statistical_values, statistical_variances = (
-        at.calc_uncorrelated_pdf_normalization(
-            pdf_view.value,
-            pdf_view.variance,
-            ct09_view.value,
-            ct09_view.variance,
-            general_view.value,
-            general_view.variance,
-        )
-    )
-    if not np.allclose(central_values, statistical_values):
-        raise RuntimeError("Central PDF normalization paths disagree.")
-
-    scale_values = np.stack(
-        [scale_histograms[field].view(flow=True).value for field in scale_fields]
-    )
-    normalized_members = at.calc_ratio_normalized_variations(
-        scale_values,
-        scale_values[central_index],
-        central_values,
-    )
-    lower_values, upper_values = at.calc_variation_envelope_values(
-        normalized_members
-    )
-    coherent_interval = at.calc_coherent_variation_interval_values(
-        normalized_members,
-        central_index,
-    )
-
-    axis = general_histogram.axes[0]
-    results = {
-        "central": histogram_from_flow_values(axis, central_values),
-        "lower": histogram_from_flow_values(axis, lower_values),
-        "upper": histogram_from_flow_values(axis, upper_values),
-        "statistical": histogram_from_flow_values(
-            axis,
-            statistical_values,
-            statistical_variances,
-        ),
-        "normalized_members": normalized_members,
-    }
-    return results, coherent_interval
 
 
 def statistical_marker_centers(histogram):

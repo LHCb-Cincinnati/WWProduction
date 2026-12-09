@@ -30,47 +30,8 @@ import AnalysisTools as at
 import matplotlib.pyplot as plt
 
 
-PDF_FAMILIES = {
-    "PDF4LHC21": {
-        "branch": "PDF_variation_PDF4LHC21_mc",
-        "label": "PDF4LHC21 NNLO MC",
-        "method": "ordered",
-        "method_label": "68% CL ordered replica interval",
-        "color": "purple",
-    },
-    "PDF4LHC15": {
-        "branch": "PDF_variation_PDF4LHC15_nlo_mc",
-        "label": "PDF4LHC15 NLO MC",
-        "method": "ordered",
-        "method_label": "68% CL ordered replica interval",
-        "color": "#A65300",
-    },
-    "NNPDF31NLO": {
-        "branch": "PDF_variation_NNPDF31_nlo_as_0118",
-        "label": "NNPDF3.1 NLO",
-        "method": "replica_stddev",
-        "method_label": "68% CL replica standard deviation",
-        "color": "green",
-    },
-    "MSHT20NLO": {
-        "branch": "PDF_variation_MSHT20nlo_as118",
-        "label": "MSHT20 NLO",
-        "method": "asymmetric_hessian",
-        "method_label": "68% CL asymmetric Hessian",
-        "confidence_scale": 1.0,
-        "color": "darkred",
-    },
-    "CT18NLO": {
-        "branch": "PDF_variation_CT18NLO",
-        "label": "CT18 NLO",
-        "method": "asymmetric_hessian",
-        "method_label": "68% CL asymmetric Hessian",
-        "confidence_scale": 1.0 / 1.64485,
-        "color": "blue",
-    },
-}
-
-PDF_BINS = list(np.linspace(0, 100, 4)) + [150, 200, 2000]
+PDF_FAMILIES = at.NLO_PDF_FAMILIES
+PDF_BINS = at.VARIATION_BINS
 LEGEND_FONT_SIZE = 18
 NOMINAL_STATISTICAL_LAST_X = 250.0
 CROSS_SECTION_Y_LABEL = r"$\sigma$ [fb]"
@@ -120,59 +81,7 @@ def inspect_pdf_schema(file_names):
         ValueError: If files disagree on their PDF member fields.
     """
 
-    required_particle_branches = {
-        "BornLepton",
-        "BornAntiLepton",
-        "BareLepton",
-        "BareAntiLepton",
-    }
-    expected_members = None
-    expected_ct09_branch = None
-    for file_name in file_names:
-        with uproot.open(file_name) as root_file:
-            if "Tree" not in root_file:
-                raise KeyError(f"ROOT file has no 'Tree': {file_name}")
-            input_tree = root_file["Tree"]
-            available_branches = set(input_tree.keys(recursive=False))
-            missing_particles = required_particle_branches - available_branches
-            if missing_particles:
-                raise KeyError(
-                    f"Missing particle branches in {file_name}: "
-                    f"{sorted(missing_particles)}"
-                )
-            file_ct09_branch = at.resolve_ct09mcs_weight_branch(
-                available_branches
-            )
-
-            file_members = {}
-            for family, settings in PDF_FAMILIES.items():
-                branch = settings["branch"]
-                if branch not in available_branches:
-                    raise KeyError(f"Missing PDF branch '{branch}' in {file_name}")
-                fields = input_tree.arrays([branch], entry_stop=1)[branch].fields
-                file_members[family] = sorted(
-                    fields,
-                    key=pdf_member_number,
-                )
-                if not file_members[family] or file_members[family][0] != "PDFMember0":
-                    raise ValueError(
-                        f"PDF branch '{branch}' has no PDFMember0 central value."
-                    )
-
-            if expected_members is None:
-                expected_members = file_members
-                expected_ct09_branch = file_ct09_branch
-            elif file_members != expected_members:
-                raise ValueError(
-                    f"PDF member fields in {file_name} do not match the first "
-                    "input file."
-                )
-            elif file_ct09_branch != expected_ct09_branch:
-                raise ValueError(
-                    f"CT09MCS branch alias in {file_name} does not match the "
-                    "first input file."
-                )
-    return expected_members, expected_ct09_branch
+    return at.inspect_nlo_pdf_schema(file_names, families=PDF_FAMILIES)
 
 
 def initialize_histograms(pdf_members):
@@ -336,93 +245,12 @@ def calculate_pdf_results(member_accumulators, general_histogram, ct09_histogram
         interval.
     """
 
-    general_view = general_histogram.view(flow=True)
-    ct09_view = ct09_histogram.view(flow=True)
-    normalization_factor = at.calc_pdf_histogram_normalization_factor(
-        ct09_histogram,
+    return at.calculate_nlo_pdf_results(
+        member_accumulators,
         general_histogram,
+        ct09_histogram,
+        families=PDF_FAMILIES,
     )
-    results = {}
-    pdf4lhc21_cross_section = None
-    for family, settings in PDF_FAMILIES.items():
-        accumulator = member_accumulators[family]
-        member_values = accumulator["sumw"]
-        if settings["method"] == "ordered":
-            raw_band_values = at.calc_pdf_mc_envelope_values(member_values)
-        elif settings["method"] == "replica_stddev":
-            raw_band_values = at.calc_pdf_mc_stddev_values(member_values)
-        elif settings["method"] == "asymmetric_hessian":
-            raw_band_values = at.calc_pdf_asymmetric_hessian_values(
-                member_values,
-                confidence_scale=settings["confidence_scale"],
-            )
-        else:
-            raise ValueError(f"Unsupported PDF uncertainty method for {family}.")
-
-        normalized_band_values = at.normalize_pdf_band_values(
-            raw_band_values[0],
-            raw_band_values[1],
-            raw_band_values[2],
-            normalization_factor,
-        )
-        band = tuple(
-            histogram_from_flow_values(
-                bh.axis.Variable(PDF_BINS),
-                values,
-            )
-            for values in normalized_band_values
-        )
-        statistical_values, statistical_variances = (
-            at.calc_uncorrelated_pdf_normalization(
-                member_values[0],
-                accumulator["central_sumw2"],
-                ct09_view.value,
-                ct09_view.variance,
-                general_view.value,
-                general_view.variance,
-            )
-        )
-        statistical_histogram = histogram_from_flow_values(
-            bh.axis.Variable(PDF_BINS),
-            statistical_values,
-            statistical_variances,
-        )
-        results[family] = {
-            "band": band,
-            "ratio": at.calc_pdf_ratio_hists(*band),
-            "central_member_raw": histogram_from_flow_values(
-                bh.axis.Variable(PDF_BINS),
-                member_values[0],
-                accumulator["central_sumw2"],
-            ),
-            "central_member_profile": at.profile_to_weight_histogram(
-                accumulator["central_profile"]
-            ),
-            "statistical": statistical_histogram,
-        }
-        if family == "PDF4LHC21":
-            reweight_values, reweight_variances = (
-                at.calc_uncorrelated_ratio_values(
-                    member_values[0],
-                    accumulator["central_sumw2"],
-                    ct09_view.value,
-                    ct09_view.variance,
-                )
-            )
-            results[family]["ct09_reweight"] = histogram_from_flow_values(
-                bh.axis.Variable(PDF_BINS),
-                reweight_values,
-                reweight_variances,
-            )
-            normalized_member_values = member_values * normalization_factor
-            pdf4lhc21_cross_section = (
-                at.calc_pdf_mc_cross_section_interval_values(
-                    normalized_member_values
-                )
-            )
-
-    ct09_central = general_histogram.copy()
-    return results, ct09_central, pdf4lhc21_cross_section
 
 
 def step_values(values):
